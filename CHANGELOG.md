@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning][].
 [keep a changelog]: https://keepachangelog.com/en/1.0.0/
 [semantic versioning]: https://semver.org/spec/v2.0.0.html
 
+## [Unreleased]
+
+### Added
+
+- UMAP 0.6 feature parity: `optimizer` (`"adam"`, `"momentum"`, `"sgd"`, `"compatibility"`), `compatibility_layout`, `init="auto" | "recursive" | "pca"`, label-propagation recursive initialization, random-projection hard-negative sampling, and adaptive negative sample scaling.
+- `transform()` out-of-sample embedding support across JAX, PyTorch, and MLX backends (`move_other=False`, `self_embedding`).
+- Stage 1 exact accelerator k-NN search (`nearest_neighbor_backend`) across JAX, PyTorch, and MLX, plus `umap-learn` fuzzy simplicial set delegation.
+
+### Changed
+
+- Vertex-decoupled repulsion optimization, $O(N)$ inverse permutation for hard-negative ranks, compiled MLX optimizer steps, and shared `umap-learn` helpers across spectral, initialization, k-NN, and layout modules.
+- Made `jax`/`jaxlib` optional extras so users can install only the backend(s) they need.
+
 ## [0.1.0]
 
 ### Added

@@ -1,23 +1,27 @@
-import jax
+import importlib
+
 import numpy as np
 import pytest
 import scipy.sparse
 import umap.spectral
 
-from umapjax.spectral.jax import spectral_layout as spectral_layout_jax
-from umapjax.spectral.torch import spectral_layout as spectral_layout_torch
+from _helpers import AVAILABLE_LAYOUT_BACKENDS, HAS_JAX, HAS_TORCH
 
-# Backend dispatch for parameterized tests
-BACKENDS = {
-    "jax": spectral_layout_jax,
-    "torch": spectral_layout_torch,
+_SPECTRAL_MODULES = {
+    "jax": "umapjax.spectral.jax",
+    "mx": "umapjax.spectral.mlx",
+    "torch": "umapjax.spectral.torch",
 }
 
 
-@pytest.mark.parametrize("backend", ["jax", "torch"])
+def _get_spectral_layout(backend: str):
+    return importlib.import_module(_SPECTRAL_MODULES[backend]).spectral_layout
+
+
+@pytest.mark.parametrize("backend", AVAILABLE_LAYOUT_BACKENDS)
 def test_spectral_layout_deterministic(backend):
     """Test that spectral layout is deterministic with same seed."""
-    spectral_layout = BACKENDS[backend]
+    spectral_layout = _get_spectral_layout(backend)
 
     n_samples = 50
     graph = scipy.sparse.random(n_samples, n_samples, density=0.1, random_state=42)
@@ -35,11 +39,11 @@ def test_spectral_layout_deterministic(backend):
     np.testing.assert_allclose(emb1, emb3, atol=1e-5)
 
 
-@pytest.mark.parametrize("backend", ["jax", "torch"])
+@pytest.mark.parametrize("backend", AVAILABLE_LAYOUT_BACKENDS)
 @pytest.mark.parametrize("graph_type", ["connected", "multi_component"])
 def test_spectral_consistency(backend, graph_type):
     """Test consistency with umap-learn for connected and multi-component graphs."""
-    spectral_layout = BACKENDS[backend]
+    spectral_layout = _get_spectral_layout(backend)
 
     n_samples = 100
     dim = 2
@@ -108,9 +112,12 @@ def test_spectral_consistency(backend, graph_type):
             assert np.all(np.linalg.norm(c_emb, axis=0) > 1e-3)
 
 
+@pytest.mark.skipif(not HAS_JAX, reason="JAX not available")
 @pytest.mark.parametrize("enable_x64", [True, False])
 def test_spectral_layout_lobpcg_jax(monkeypatch, enable_x64):
     """Test JAX spectral layout using the LOBPCG path (forced by low threshold)."""
+    import jax
+
     jax.config.update("jax_enable_x64", enable_x64)
 
     rng = np.random.default_rng(42)
@@ -132,7 +139,7 @@ def test_spectral_layout_lobpcg_jax(monkeypatch, enable_x64):
     # Patch umap-learn's spectral_layout to support the 'method' argument
     monkeypatch.setattr(umap.spectral, "spectral_layout", umap.spectral._spectral_layout)
 
-    emb = spectral_layout_jax(
+    emb = umapjax.spectral.jax.spectral_layout(
         data=X,
         graph=graph,
         dim=dim,
@@ -149,6 +156,7 @@ def test_spectral_layout_lobpcg_jax(monkeypatch, enable_x64):
     np.testing.assert_allclose(emb * signs, emb_ref, atol=4e-3)
 
 
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not available")
 def test_spectral_layout_lobpcg_torch(monkeypatch):
     """Test PyTorch spectral layout using the LOBPCG path (forced by low threshold)."""
     rng = np.random.default_rng(42)
@@ -170,7 +178,7 @@ def test_spectral_layout_lobpcg_torch(monkeypatch):
     # Patch umap-learn's spectral_layout to support the 'method' argument
     monkeypatch.setattr(umap.spectral, "spectral_layout", umap.spectral._spectral_layout)
 
-    emb = spectral_layout_torch(
+    emb = umapjax.spectral.torch.spectral_layout(
         data=X,
         graph=graph,
         dim=dim,
@@ -187,8 +195,11 @@ def test_spectral_layout_lobpcg_torch(monkeypatch):
     np.testing.assert_allclose(emb * signs, emb_ref, atol=5e-2)
 
 
+@pytest.mark.skipif(not (HAS_JAX and HAS_TORCH), reason="JAX and PyTorch required")
 def test_spectral_torch_matches_jax():
     """Test that PyTorch and JAX implementations produce similar results."""
+    spectral_layout_jax = _get_spectral_layout("jax")
+    spectral_layout_torch = _get_spectral_layout("torch")
     n_samples = 100
     graph = scipy.sparse.random(n_samples, n_samples, density=0.1, random_state=42)
     graph = (graph + graph.T) / 2
