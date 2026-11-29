@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning][].
 [keep a changelog]: https://keepachangelog.com/en/1.0.0/
 [semantic versioning]: https://semver.org/spec/v2.0.0.html
 
-## [Unreleased]
+## [0.2.0]
 
 ### Added
 
@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning][].
 ### Changed
 
 - Vertex-decoupled repulsion optimization, $O(N)$ inverse permutation for hard-negative ranks, compiled MLX optimizer steps, and shared `umap-learn` helpers across spectral, initialization, k-NN, and layout modules.
-- Made `jax`/`jaxlib` optional extras so users can install only the backend(s) they need.
+- Made `jax`/`jaxlib` optional extras (`umapjax[jax]`, `umapjax[torch]`, `umapjax[mlx]`, `umapjax[all]`) and defaulted `layout_backend="auto"` to select the first installed backend.
 
 ## [0.1.0]
 

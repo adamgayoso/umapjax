@@ -1818,7 +1818,7 @@ wheels = [
 
 [[package]]
 name = "umapjax"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "jaxtyping" },
@@ -1900,7 +1900,7 @@ requires-dist = [
     { name = "umap-learn", specifier = ">=0.5.5" },
     { name = "umapjax", extras = ["jax", "mlx", "torch"], marker = "extra == 'all'" },
 ]
-provides-extras = ["jax", "mlx", "torch", "rinnd", "all"]
+provides-extras = ["all", "jax", "mlx", "rinnd", "torch"]
 
 [package.metadata.requires-dev]
 dev = [
