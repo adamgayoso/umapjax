@@ -13,6 +13,7 @@ import inspect
 import warnings
 from collections.abc import Callable
 from importlib import import_module
+from importlib.util import find_spec
 from typing import Any, Literal
 
 import numpy as np
@@ -73,9 +74,24 @@ def _lazy_import(backend: str, backends: dict, backend_type: str) -> Callable:
         ) from e
 
 
+def _resolve_layout_backend(backend: str) -> str:
+    """Resolve ``layout_backend="auto"`` to the first installed accelerator backend."""
+    if backend == "auto":
+        for name, pkg in (("jax", "jax"), ("mx", "mlx"), ("torch", "torch")):
+            if find_spec(pkg) is not None:
+                return name
+        raise ImportError(
+            "No layout backend installed. Install one with: "
+            "pip install 'umapjax[jax]', 'umapjax[torch]', or 'umapjax[mlx]'"
+        )
+    if backend not in _LAYOUT_BACKENDS:
+        raise ValueError(f"Unknown layout_backend: {backend!r}")
+    return backend
+
+
 def _get_layout_fn(backend: str) -> Callable:
     """Get the layout optimization function for the specified backend."""
-    return _lazy_import(backend, _LAYOUT_BACKENDS, "layout_backend")
+    return _lazy_import(_resolve_layout_backend(backend), _LAYOUT_BACKENDS, "layout_backend")
 
 
 def _get_spectral_fn(backend: str) -> Callable:
@@ -127,7 +143,7 @@ def simplicial_set_embedding(
     tqdm_kwds: dict | None = None,
     batch_size: int | None = None,
     spectral_backend: Literal["jax", "mx", "torch", "scipy"] = "scipy",
-    layout_backend: Literal["jax", "mx", "torch"] = "jax",
+    layout_backend: Literal["auto", "jax", "mx", "torch"] = "auto",
     optimizer: Literal["adam", "momentum", "sgd", "compatibility"] | None = None,
     compatibility_layout: bool | None = None,
     negative_selection_range: int | None = 200_000,
@@ -190,8 +206,9 @@ def simplicial_set_embedding(
         Backend used for spectral layout initialization: ``"scipy"``,
         ``"jax"``, ``"torch"``, or ``"mx"``.
     layout_backend
-        Accelerator backend used for layout optimization: ``"jax"``, ``"torch"``,
-        or ``"mx"``.
+        Accelerator backend used for layout optimization: ``"auto"`` (first
+        installed among ``"jax"``, ``"mx"``, ``"torch"``), ``"jax"``,
+        ``"torch"``, or ``"mx"``.
     optimizer
         Optimizer to use: ``"adam"``, ``"momentum"``, ``"sgd"``,
         ``"compatibility"``, or ``None``.
@@ -234,11 +251,10 @@ def simplicial_set_embedding(
     if n_epochs is None:
         n_epochs = default_epochs
 
-    if n_epochs > 10:
-        graph.data[graph.data < (graph.data.max() / float(n_epochs))] = 0.0
-    elif graph.nnz > 0:
-        graph.data[graph.data < (graph.data.max() / float(default_epochs))] = 0.0
-    graph.eliminate_zeros()
+    if graph.nnz > 0:
+        cutoff_epochs = float(n_epochs) if n_epochs > 10 else float(default_epochs)
+        graph.data[graph.data < (graph.data.max() / cutoff_epochs)] = 0.0
+        graph.eliminate_zeros()
 
     spectral_fn = _get_spectral_fn(spectral_backend)
     optimize_layout_fn = _get_layout_fn(layout_backend)
@@ -258,10 +274,6 @@ def simplicial_set_embedding(
         optimize_layout_fn=optimize_layout_fn,
         a=a,
         b=b,
-        gamma=gamma,
-        initial_alpha=initial_alpha,
-        negative_sample_rate=negative_sample_rate,
-        n_epochs=n_epochs,
         metric=metric,
         metric_kwds=metric_kwds,
         compatibility_layout=compat,
@@ -461,7 +473,9 @@ class UmapJax(UMAP):
         Chunk size used in the layout optimization loop. If ``None``, selected
         automatically from problem size and backend.
     layout_backend
-        Accelerator backend for layout optimization: ``"jax"``, ``"mx"``, or ``"torch"``.
+        Accelerator backend for layout optimization: ``"auto"`` (default; selects
+        the first installed backend among ``"jax"``, ``"mx"``, and ``"torch"``),
+        ``"jax"``, ``"mx"``, or ``"torch"``.
     device
         Optional device string (e.g., ``"cuda"``, ``"mps"``, ``"cpu"`` for PyTorch).
     """
@@ -520,14 +534,14 @@ class UmapJax(UMAP):
         init_scale_factor: float = 1.0,
         recursive_init_kwds: dict[str, Any] | None = None,
         batch_size: int | None = None,
-        layout_backend: Literal["jax", "mx", "torch"] = "jax",
+        layout_backend: Literal["auto", "jax", "mx", "torch"] = "auto",
         device: str | None = None,
     ):
         if output_metric != "euclidean":
             raise NotImplementedError("Only euclidean output metric is implemented.")
         if densmap:
             raise NotImplementedError("Densmap is not implemented.")
-        if layout_backend not in _LAYOUT_BACKENDS:
+        if layout_backend != "auto" and layout_backend not in _LAYOUT_BACKENDS:
             raise ValueError(f"Unknown layout_backend: {layout_backend!r}")
         if spectral_backend not in _SPECTRAL_BACKENDS:
             raise ValueError(f"Unknown spectral_backend: {spectral_backend!r}")
@@ -650,19 +664,29 @@ class UmapJax(UMAP):
         self._umapjax_init_override = self.init
         self._umapjax_compat_override = compat
         self._umapjax_opt_override = resolved_opt
-        self._accel_knn_data_ = None
         self._accel_knn_backend_ = None
 
-        use_accel_knn = (
+        wants_accel_knn = (
             self.nearest_neighbor_backend in _ACCEL_KNN_BACKENDS
             and self.metric != "precomputed"
             and self.precomputed_knn[0] is None
-            and not sp.issparse(X)
-            and not self.unique
         )
+        if wants_accel_knn and (sp.issparse(X) or self.unique):
+            warnings.warn(
+                f"nearest_neighbor_backend={self.nearest_neighbor_backend!r} does not support "
+                "sparse matrices or unique=True; falling back to umap-learn k-NN.",
+                UserWarning,
+                stacklevel=2,
+            )
+        use_accel_knn = wants_accel_knn and not sp.issparse(X) and not self.unique
 
         try:
             if use_accel_knn:
+                if not isinstance(self.metric, str):
+                    raise ValueError(
+                        f"nearest_neighbor_backend={self.nearest_neighbor_backend!r} requires a named string "
+                        "metric ('euclidean', 'sqeuclidean', 'cosine', 'manhattan'), not a callable."
+                    )
                 X_dense = check_array(
                     X, dtype=np.float32, accept_sparse=False, order="C", ensure_all_finite=ensure_all_finite
                 )
@@ -671,12 +695,11 @@ class UmapJax(UMAP):
                     knn_idx, knn_dists = knn_search(
                         X_dense,
                         n_neighbors=eff_k,
-                        metric=self.metric if isinstance(self.metric, str) else "invalid",
+                        metric=self.metric,
                         backend=self.nearest_neighbor_backend,
                         device=self.device,
                     )
                     self.precomputed_knn = (knn_idx, knn_dists, None)
-                    self._accel_knn_data_ = X_dense
                     self._accel_knn_backend_ = self.nearest_neighbor_backend
 
             if _HAS_UMAP_06:
@@ -771,14 +794,15 @@ class UmapJax(UMAP):
             Projected coordinates of shape ``(n_query, n_components)`` as
             ``float32``, or a sparse graph when ``transform_mode="graph"``.
         """
-        check_is_fitted(self, attributes=["embedding_", "_raw_data"])
+        required_attrs = ["graph_", "_raw_data"] if self.transform_mode == "graph" else ["embedding_", "_raw_data"]
+        check_is_fitted(self, attributes=required_attrs)
         if self._raw_data.shape[0] == 1:
             raise ValueError("Transform unavailable when model was fit with only a single data sample.")
 
-        accel_data = getattr(self, "_accel_knn_data_", None)
         accel_backend = getattr(self, "_accel_knn_backend_", None)
 
-        if accel_data is not None and accel_backend is not None and self.metric != "precomputed":
+        if accel_backend is not None and self.metric != "precomputed" and not sp.issparse(self._raw_data):
+            X_ref = np.asarray(self._raw_data, dtype=np.float32)
             X_q = check_array(
                 X,
                 dtype=np.float32,
@@ -787,7 +811,7 @@ class UmapJax(UMAP):
                 ensure_all_finite=ensure_all_finite,
             )
             indices, dists = knn_search(
-                accel_data,
+                X_ref,
                 n_neighbors=self._n_neighbors,
                 metric=self.metric,
                 backend=accel_backend,
@@ -797,7 +821,7 @@ class UmapJax(UMAP):
             graph = build_bipartite_fuzzy_graph(
                 indices,
                 dists,
-                n_train=accel_data.shape[0],
+                n_train=X_ref.shape[0],
                 n_neighbors=self._n_neighbors,
                 local_connectivity=self.local_connectivity,
                 disconnection_distance=self._disconnection_distance,

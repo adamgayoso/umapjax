@@ -36,7 +36,7 @@ This package implements the following accelerator backends across layout optimiz
 from typing import Literal
 import umapjax
 
-layout_backend: Literal["jax", "mx", "torch"] = "jax"
+layout_backend: Literal["auto", "jax", "mx", "torch"] = "auto"
 spectral_backend: Literal["jax", "mx", "torch", "scipy"] = "scipy"
 nearest_neighbor_backend: Literal["auto", "pynndescent", "rinnd", "jax", "mx", "torch"] = "auto"
 

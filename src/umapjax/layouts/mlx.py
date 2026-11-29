@@ -20,19 +20,8 @@ from umapjax.layouts._common import (
     ADAM_BETA1,
     ADAM_BETA2,
     ADAM_EPSILON,
-    compute_negative_selection_params,
-    compute_node_out_weight,
-    compute_node_weight_sum,
-    create_alpha_schedule,
-    create_momentum_schedule,
-    extract_seed,
-    normalize_tqdm_kwds,
-    prepare_edges,
-    resolve_move_other,
-    resolve_optimizer,
-    resolve_self_embedding,
-    sample_negative_force_ratio,
-    update_adaptive_negative_scale,
+    adapt_neg_scale_step,
+    prepare_layout_context,
 )
 
 
@@ -307,56 +296,54 @@ def optimize_layout_euclidean(
         Optimized ``(n_samples, n_components)`` float32 NumPy array.
     """
     del device
-    n_epochs_int = int(n_epochs)
-    if n_epochs_int <= 0 or weight.shape[0] == 0:
+    if int(n_epochs) <= 0 or weight.shape[0] == 0:
         return np.asarray(head_embedding, dtype=np.float32).copy()
 
-    opt = resolve_optimizer(optimizer)
-    self_emb_flag = resolve_self_embedding(head_embedding, tail_embedding, self_embedding)
-    move_other_flag = resolve_move_other(head_embedding, tail_embedding, move_other, self_emb_flag)
-    head_arr, tail_arr, weight_arr = prepare_edges(head, tail, weight, n_epochs_int, sort_by_head=(opt != "sgd"))
-    seed = extract_seed(rng_state)
-    neg_rate = max(0, int(negative_sample_rate))
-
-    n_head = head_embedding.shape[0]
-    n_tail = tail_embedding.shape[0]
-    n_edges = weight_arr.shape[0]
+    ctx = prepare_layout_context(
+        head_embedding=head_embedding,
+        tail_embedding=tail_embedding,
+        head=head,
+        tail=tail,
+        weight=weight,
+        n_epochs=n_epochs,
+        rng_state=rng_state,
+        initial_alpha=initial_alpha,
+        negative_sample_rate=negative_sample_rate,
+        optimizer=optimizer,
+        negative_selection_range=negative_selection_range,
+        negative_sample_scale=negative_sample_scale,
+        negative_sample_scale_adaptation_samples=negative_sample_scale_adaptation_samples,
+        self_embedding=self_embedding,
+        move_other=move_other,
+        good_initialization=good_initialization,
+        verbose=verbose,
+        tqdm_kwds=tqdm_kwds,
+    )
+    n_head, n_tail, n_edges = ctx.n_head, ctx.n_tail, ctx.n_edges
 
     head_emb_mx = mx.array(head_embedding, dtype=mx.float32)
-    tail_emb_fixed = None if self_emb_flag else mx.array(tail_embedding, dtype=mx.float32)
-    head_mx = mx.array(head_arr, dtype=mx.int32)
-    tail_mx = mx.array(tail_arr, dtype=mx.int32)
-    weight_mx = mx.array(weight_arr, dtype=mx.float32)
+    tail_emb_fixed = None if ctx.self_embedding else mx.array(tail_embedding, dtype=mx.float32)
+    head_mx = mx.array(ctx.head, dtype=mx.int32)
+    tail_mx = mx.array(ctx.tail, dtype=mx.int32)
+    weight_mx = mx.array(ctx.weight, dtype=mx.float32)
 
-    key = mx.random.key(seed)
-    use_hard_neg, window_size, cur_neg_scale = compute_negative_selection_params(
-        n_tail, negative_selection_range, negative_sample_scale
-    )
-    prior_neg_scale = cur_neg_scale
+    key = mx.random.key(ctx.seed)
+    cur_neg_scale = ctx.init_neg_scale
+    prior_neg_scale = ctx.init_neg_scale
     anchor_neg_ratio = -1.0
-    adapt_rng = np.random.RandomState(42)
-    adapt_active = (
-        use_hard_neg
-        and self_emb_flag
-        and int(negative_sample_scale_adaptation_samples) > 0
-        and negative_sample_scale is None
-        and opt != "sgd"
-    )
+    adapt_rng = np.random.RandomState(ctx.seed)
     neg_scale_mx = mx.array(cur_neg_scale, dtype=mx.float32)
 
-    alpha_schedule = create_alpha_schedule(opt, n_epochs_int, initial_alpha, good_initialization)
-    progress_kwds = normalize_tqdm_kwds(verbose, tqdm_kwds)
-
-    if opt == "sgd":
+    if ctx.optimizer == "sgd":
         chunk_fn = mx.compile(
             functools.partial(
                 _compute_chunk_forces,
                 a=float(a),
                 b=float(b),
                 gamma=float(gamma),
-                move_other=move_other_flag,
-                include_self_check=self_emb_flag,
-                use_negatives=(neg_rate > 0),
+                move_other=ctx.move_other,
+                include_self_check=ctx.self_embedding,
+                use_negatives=(ctx.neg_rate > 0),
             )
         )
         chunk_size = int(batch_size) if batch_size is not None else min(n_head, n_edges)
@@ -365,13 +352,15 @@ def optimize_layout_euclidean(
         padding_len = n_batches * chunk_size - n_edges
         pad_mx = mx.full((padding_len,), -1, dtype=mx.int32) if padding_len > 0 else None
 
-        for epoch in tqdm(range(n_epochs_int), **progress_kwds):
-            alpha_t = mx.array(alpha_schedule[epoch], dtype=mx.float32)
-            curr_tail_emb = head_emb_mx if self_emb_flag else tail_emb_fixed
+        for epoch in tqdm(range(ctx.n_epochs), **ctx.progress_kwds):
+            alpha_t = mx.array(ctx.alpha_schedule[epoch], dtype=mx.float32)
+            curr_tail_emb = head_emb_mx if ctx.self_embedding else tail_emb_fixed
 
-            if use_hard_neg:
+            if ctx.use_hard_neg:
                 key, proj_key = mx.random.split(key)
-                sorted_nodes, head_ranks = _build_projection_order(head_emb_mx, curr_tail_emb, proj_key, self_emb_flag)
+                sorted_nodes, head_ranks = _build_projection_order(
+                    head_emb_mx, curr_tail_emb, proj_key, ctx.self_embedding
+                )
 
             key, perm_key = mx.random.split(key)
             indices = mx.arange(n_edges, dtype=mx.int32)
@@ -387,28 +376,28 @@ def optimize_layout_euclidean(
                 c_tail = tail_mx[safe_idx]
                 c_weight = mx.where(valid, weight_mx[safe_idx], 0.0)
 
-                if neg_rate > 0:
+                if ctx.neg_rate > 0:
                     key, subkey = mx.random.split(key)
-                    if use_hard_neg:
+                    if ctx.use_hard_neg:
                         offsets = mx.random.randint(
                             low=0,
-                            high=window_size,
-                            shape=(chunk_size, neg_rate),
+                            high=ctx.window_size,
+                            shape=(chunk_size, ctx.neg_rate),
                             key=subkey,
                         )
-                        lo = mx.clip(head_ranks[c_head] - window_size // 2, 0, n_tail - window_size)
+                        lo = mx.clip(head_ranks[c_head] - ctx.window_size // 2, 0, n_tail - ctx.window_size)
                         j_s = sorted_nodes[lo[:, None] + offsets]
                     else:
                         j_s = mx.random.randint(
                             low=0,
                             high=n_tail,
-                            shape=(chunk_size, neg_rate),
+                            shape=(chunk_size, ctx.neg_rate),
                             key=subkey,
                         )
                 else:
                     j_s = mx.zeros((chunk_size, 1), dtype=mx.int32)
 
-                curr_tail_batch = head_emb_mx if self_emb_flag else tail_emb_fixed
+                curr_tail_batch = head_emb_mx if ctx.self_embedding else tail_emb_fixed
                 f_head, f_tail = chunk_fn(
                     head_embedding=head_emb_mx,
                     tail_embedding=curr_tail_batch,
@@ -419,7 +408,7 @@ def optimize_layout_euclidean(
                     neg_scale=neg_scale_mx,
                 )
                 head_emb_mx = head_emb_mx.at[c_head].add(alpha_t * f_head)
-                if move_other_flag:
+                if ctx.move_other:
                     head_emb_mx = head_emb_mx.at[c_tail].add(alpha_t * f_tail)
 
             mx.eval(head_emb_mx, key)
@@ -427,14 +416,14 @@ def optimize_layout_euclidean(
         return np.array(head_emb_mx, dtype=np.float32)
 
     # Vertex-decoupled Force-accumulating Adam or Momentum
-    attr_fn = mx.compile(functools.partial(_compute_attr_forces, a=float(a), b=float(b), move_other=move_other_flag))
+    attr_fn = mx.compile(functools.partial(_compute_attr_forces, a=float(a), b=float(b), move_other=ctx.move_other))
     rep_fn = mx.compile(
         functools.partial(
             _compute_vertex_repulsion,
             a=float(a),
             b=float(b),
             gamma=float(gamma),
-            include_self_check=self_emb_flag,
+            include_self_check=ctx.self_embedding,
         )
     )
 
@@ -442,26 +431,21 @@ def optimize_layout_euclidean(
     chunk_size = max(1, chunk_size)
     v_chunk = min(n_head, 65_536)
 
-    k_rep = min(max(neg_rate * 2, 10), 20) if neg_rate > 0 else 0
+    k_rep = ctx.k_rep
     if k_rep > 0:
-        node_out_weight = compute_node_out_weight(head_arr, weight_arr, n_head)
-        rep_weights_mx = mx.array(node_out_weight * (float(neg_rate) / float(k_rep)), dtype=mx.float32)
+        rep_weights_mx = mx.array(ctx.rep_weights, dtype=mx.float32)
         all_v_ids_mx = mx.arange(n_head, dtype=mx.int32)
 
-    if opt == "adam":
+    if ctx.optimizer == "adam":
         m = mx.zeros_like(head_emb_mx)
         v = mx.zeros_like(head_emb_mx)
     else:
         velocity = mx.zeros_like(head_emb_mx)
-        node_weight_sum = mx.array(
-            compute_node_weight_sum(head_arr, tail_arr, weight_arr, n_head, move_other_flag),
-            dtype=mx.float32,
-        )[:, None]
-        momentum_schedule = create_momentum_schedule(n_epochs_int)
+        node_weight_sum = mx.array(ctx.node_weight_sum, dtype=mx.float32)[:, None]
 
-    for epoch in tqdm(range(n_epochs_int), **progress_kwds):
-        alpha_t = mx.array(alpha_schedule[epoch], dtype=mx.float32)
-        curr_tail_emb = head_emb_mx if self_emb_flag else tail_emb_fixed
+    for epoch in tqdm(range(ctx.n_epochs), **ctx.progress_kwds):
+        alpha_t = mx.array(ctx.alpha_schedule[epoch], dtype=mx.float32)
+        curr_tail_emb = head_emb_mx if ctx.self_embedding else tail_emb_fixed
         forces = mx.zeros_like(head_emb_mx)
 
         # Pass 1: Attractive edge pass
@@ -477,28 +461,30 @@ def optimize_layout_euclidean(
                 edge_weights=weight_mx[start:end],
             )
             forces = forces.at[c_head].add(f_head)
-            if move_other_flag:
+            if ctx.move_other:
                 forces = forces.at[c_tail].add(f_tail)
 
         # Pass 2: Vertex-decoupled repulsion (zero scatter-add)
         if k_rep > 0:
-            if use_hard_neg:
+            if ctx.use_hard_neg:
                 key, proj_key = mx.random.split(key)
-                sorted_nodes, head_ranks = _build_projection_order(head_emb_mx, curr_tail_emb, proj_key, self_emb_flag)
-                if adapt_active and 10 <= epoch <= n_epochs_int // 2 and epoch % 10 == 0:
+                sorted_nodes, head_ranks = _build_projection_order(
+                    head_emb_mx, curr_tail_emb, proj_key, ctx.self_embedding
+                )
+                if ctx.adapt_active and 10 <= epoch <= ctx.n_epochs // 2 and epoch % 10 == 0:
                     mx.eval(head_emb_mx, sorted_nodes)
-                    ratio = sample_negative_force_ratio(
+                    cur_neg_scale, anchor_neg_ratio = adapt_neg_scale_step(
                         np.array(head_emb_mx, dtype=np.float32),
-                        np.array(sorted_nodes, dtype=np.int32),
-                        window_size,
+                        cur_neg_scale,
+                        prior_neg_scale,
+                        anchor_neg_ratio,
+                        ctx.window_size,
                         float(a),
                         float(b),
                         float(gamma),
                         adapt_rng,
-                        n_sources=int(negative_sample_scale_adaptation_samples),
-                    )
-                    cur_neg_scale, anchor_neg_ratio = update_adaptive_negative_scale(
-                        cur_neg_scale, prior_neg_scale, anchor_neg_ratio, ratio
+                        ctx.adapt_samples,
+                        sorted_nodes=np.array(sorted_nodes, dtype=np.int32),
                     )
                     neg_scale_mx = mx.array(cur_neg_scale, dtype=mx.float32)
 
@@ -508,9 +494,9 @@ def optimize_layout_euclidean(
                 cur_v = ve - vs
                 v_ids = all_v_ids_mx[vs:ve]
                 key, subkey = mx.random.split(key)
-                if use_hard_neg:
-                    offsets = mx.random.randint(low=0, high=window_size, shape=(cur_v, k_rep), key=subkey)
-                    lo = mx.clip(head_ranks[v_ids] - window_size // 2, 0, n_tail - window_size)
+                if ctx.use_hard_neg:
+                    offsets = mx.random.randint(low=0, high=ctx.window_size, shape=(cur_v, k_rep), key=subkey)
+                    lo = mx.clip(head_ranks[v_ids] - ctx.window_size // 2, 0, n_tail - ctx.window_size)
                     j_s = sorted_nodes[lo[:, None] + offsets]
                 else:
                     j_s = mx.random.randint(low=0, high=n_tail, shape=(cur_v, k_rep), key=subkey)
@@ -527,13 +513,13 @@ def optimize_layout_euclidean(
             f_rep_all = rep_chunks[0] if len(rep_chunks) == 1 else mx.concatenate(rep_chunks, axis=0)
             forces = forces + f_rep_all
 
-        if opt == "adam":
+        if ctx.optimizer == "adam":
             bc1 = mx.array(1.0 - (ADAM_BETA1 ** (epoch + 1)), dtype=mx.float32)
             bc2 = mx.array(1.0 - (ADAM_BETA2 ** (epoch + 1)), dtype=mx.float32)
             head_emb_mx, m, v = _adam_step(head_emb_mx, forces, m, v, alpha_t, bc1, bc2)
             mx.eval(head_emb_mx, m, v, key)
         else:
-            mu_t = mx.array(momentum_schedule[epoch], dtype=mx.float32)
+            mu_t = mx.array(ctx.momentum_schedule[epoch], dtype=mx.float32)
             head_emb_mx, velocity = _momentum_step(head_emb_mx, forces, velocity, node_weight_sum, alpha_t, mu_t)
             mx.eval(head_emb_mx, velocity, key)
 

@@ -375,10 +375,6 @@ def recursive_init(
     spectral_fn: Callable,
     a: float,
     b: float,
-    gamma: float = 1.0,
-    initial_alpha: float = 1.0,
-    negative_sample_rate: int = 5,
-    n_epochs: int = 200,
     metric: str | Callable = "euclidean",
     metric_kwds: dict | None = None,
     coarsening_ratio: int = 4,
@@ -408,14 +404,6 @@ def recursive_init(
         UMAP curve parameter ``a``.
     b
         UMAP curve parameter ``b``.
-    gamma
-        Repulsion strength weight (accepted for signature uniformity).
-    initial_alpha
-        Initial learning rate (accepted for signature uniformity).
-    negative_sample_rate
-        Negative sample rate (accepted for signature uniformity).
-    n_epochs
-        Nominal epoch budget (accepted for signature uniformity).
     metric
         Distance metric name or callable.
     metric_kwds
@@ -439,7 +427,6 @@ def recursive_init(
     embedding
         Initialized ``(n_samples, n_components)`` float32 coordinate array.
     """
-    del gamma, initial_alpha, negative_sample_rate, n_epochs
     kwds = dict(recursive_init_kwds) if recursive_init_kwds is not None else {}
     base_threshold = max(int(kwds.get("base_init_threshold", 1024)), n_components + 2)
     base_epochs = int(kwds.get("n_embedding_epochs", 50))
@@ -599,10 +586,6 @@ def initialize_embedding(
     optimize_layout_fn: Callable,
     a: float,
     b: float,
-    gamma: float,
-    initial_alpha: float,
-    negative_sample_rate: int,
-    n_epochs: int,
     metric: str | Callable,
     metric_kwds: dict | None,
     compatibility_layout: bool = False,
@@ -636,14 +619,6 @@ def initialize_embedding(
         UMAP curve parameter ``a``.
     b
         UMAP curve parameter ``b``.
-    gamma
-        Repulsion strength weight.
-    initial_alpha
-        Initial learning rate.
-    negative_sample_rate
-        Negative samples per positive edge.
-    n_epochs
-        Optimization epoch count.
     metric
         High-dimensional distance metric.
     metric_kwds
@@ -701,10 +676,6 @@ def initialize_embedding(
                 spectral_fn=spectral_fn,
                 a=a,
                 b=b,
-                gamma=gamma,
-                initial_alpha=initial_alpha,
-                negative_sample_rate=negative_sample_rate,
-                n_epochs=n_epochs,
                 metric=metric,
                 metric_kwds=metric_kwds,
                 coarsening_ratio=recursive_coarsening_ratio,

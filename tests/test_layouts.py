@@ -241,3 +241,36 @@ def test_symmetric_self_embedding_move_other_false_and_adaptive_scale(name, opti
     assert res.shape == head_embedding.shape
     assert np.all(np.isfinite(res))
     assert not np.allclose(res, head_embedding)
+
+
+def test_move_other_true_with_mismatched_lengths_raises():
+    """move_other=True with different head/tail sizes must raise ValueError instead of out-of-bounds indexing."""
+    from umapjax.layouts._common import prepare_layout_context
+
+    head_emb = np.zeros((10, 2), dtype=np.float32)
+    tail_emb = np.zeros((30, 2), dtype=np.float32)
+    head = np.arange(10, dtype=np.int32)
+    tail = np.arange(10, dtype=np.int32)
+    weight = np.ones(10, dtype=np.float32)
+
+    with pytest.raises(ValueError, match="move_other=True requires self_embedding=True"):
+        prepare_layout_context(
+            head_embedding=head_emb,
+            tail_embedding=tail_emb,
+            head=head,
+            tail=tail,
+            weight=weight,
+            n_epochs=10,
+            rng_state=np.array([42], dtype=np.int64),
+            initial_alpha=1.0,
+            negative_sample_rate=5,
+            optimizer="adam",
+            negative_selection_range=200_000,
+            negative_sample_scale=None,
+            negative_sample_scale_adaptation_samples=128,
+            self_embedding=False,
+            move_other=True,
+            good_initialization=False,
+            verbose=False,
+            tqdm_kwds=None,
+        )

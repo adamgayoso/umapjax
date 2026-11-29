@@ -21,19 +21,8 @@ from umapjax.layouts._common import (
     ADAM_BETA1,
     ADAM_BETA2,
     ADAM_EPSILON,
-    compute_negative_selection_params,
-    compute_node_out_weight,
-    compute_node_weight_sum,
-    create_alpha_schedule,
-    create_momentum_schedule,
-    extract_seed,
-    normalize_tqdm_kwds,
-    prepare_edges,
-    resolve_move_other,
-    resolve_optimizer,
-    resolve_self_embedding,
-    sample_negative_force_ratio,
-    update_adaptive_negative_scale,
+    adapt_neg_scale_step,
+    prepare_layout_context,
 )
 
 
@@ -291,57 +280,55 @@ def optimize_layout_euclidean(
     embedding
         Optimized ``(n_samples, n_components)`` float32 NumPy array.
     """
-    n_epochs_int = int(n_epochs)
-    if n_epochs_int <= 0 or weight.shape[0] == 0:
+    if int(n_epochs) <= 0 or weight.shape[0] == 0:
         return np.asarray(head_embedding, dtype=np.float32).copy()
 
-    opt = resolve_optimizer(optimizer)
-    self_emb_flag = resolve_self_embedding(head_embedding, tail_embedding, self_embedding)
-    move_other_flag = resolve_move_other(head_embedding, tail_embedding, move_other, self_emb_flag)
-    head_arr, tail_arr, weight_arr = prepare_edges(head, tail, weight, n_epochs_int, sort_by_head=(opt != "sgd"))
-    seed = extract_seed(rng_state)
-    neg_rate = max(0, int(negative_sample_rate))
+    ctx = prepare_layout_context(
+        head_embedding=head_embedding,
+        tail_embedding=tail_embedding,
+        head=head,
+        tail=tail,
+        weight=weight,
+        n_epochs=n_epochs,
+        rng_state=rng_state,
+        initial_alpha=initial_alpha,
+        negative_sample_rate=negative_sample_rate,
+        optimizer=optimizer,
+        negative_selection_range=negative_selection_range,
+        negative_sample_scale=negative_sample_scale,
+        negative_sample_scale_adaptation_samples=negative_sample_scale_adaptation_samples,
+        self_embedding=self_embedding,
+        move_other=move_other,
+        good_initialization=good_initialization,
+        verbose=verbose,
+        tqdm_kwds=tqdm_kwds,
+    )
     resolved_device = _resolve_device(device)
-
-    n_head = head_embedding.shape[0]
-    n_tail = tail_embedding.shape[0]
-    n_edges = weight_arr.shape[0]
+    n_head, n_tail, n_edges = ctx.n_head, ctx.n_tail, ctx.n_edges
 
     head_emb_t = torch.tensor(head_embedding, dtype=torch.float32, device=resolved_device)
     tail_emb_t = (
-        head_emb_t if self_emb_flag else torch.tensor(tail_embedding, dtype=torch.float32, device=resolved_device)
+        head_emb_t if ctx.self_embedding else torch.tensor(tail_embedding, dtype=torch.float32, device=resolved_device)
     )
-    head_t = torch.tensor(head_arr, dtype=torch.long, device=resolved_device)
-    tail_t = torch.tensor(tail_arr, dtype=torch.long, device=resolved_device)
-    weight_t = torch.tensor(weight_arr, dtype=torch.float32, device=resolved_device)
+    head_t = torch.tensor(ctx.head, dtype=torch.long, device=resolved_device)
+    tail_t = torch.tensor(ctx.tail, dtype=torch.long, device=resolved_device)
+    weight_t = torch.tensor(ctx.weight, dtype=torch.float32, device=resolved_device)
 
-    generator = torch.Generator(device=resolved_device).manual_seed(seed)
-    use_hard_neg, window_size, cur_neg_scale = compute_negative_selection_params(
-        n_tail, negative_selection_range, negative_sample_scale
-    )
-    prior_neg_scale = cur_neg_scale
+    generator = torch.Generator(device=resolved_device).manual_seed(ctx.seed)
+    cur_neg_scale = ctx.init_neg_scale
+    prior_neg_scale = ctx.init_neg_scale
     anchor_neg_ratio = -1.0
-    adapt_rng = np.random.RandomState(42)
-    adapt_active = (
-        use_hard_neg
-        and self_emb_flag
-        and int(negative_sample_scale_adaptation_samples) > 0
-        and negative_sample_scale is None
-        and opt != "sgd"
-    )
+    adapt_rng = np.random.RandomState(ctx.seed)
 
-    alpha_schedule = create_alpha_schedule(opt, n_epochs_int, initial_alpha, good_initialization)
-    progress_kwds = normalize_tqdm_kwds(verbose, tqdm_kwds)
-
-    if opt == "sgd":
+    if ctx.optimizer == "sgd":
         chunk_fn = _maybe_compile(
             functools.partial(
                 _compute_chunk_forces,
                 a=float(a),
                 b=float(b),
                 gamma=float(gamma),
-                move_other=move_other_flag,
-                include_self_check=self_emb_flag,
+                move_other=ctx.move_other,
+                include_self_check=ctx.self_embedding,
             ),
             resolved_device,
             n_edges,
@@ -355,10 +342,12 @@ def optimize_layout_euclidean(
         )
 
         with torch.no_grad():
-            for epoch in tqdm(range(n_epochs_int), **progress_kwds):
-                alpha_t = float(alpha_schedule[epoch])
-                if use_hard_neg:
-                    sorted_nodes, head_ranks = _build_projection_order(head_emb_t, tail_emb_t, generator, self_emb_flag)
+            for epoch in tqdm(range(ctx.n_epochs), **ctx.progress_kwds):
+                alpha_t = float(ctx.alpha_schedule[epoch])
+                if ctx.use_hard_neg:
+                    sorted_nodes, head_ranks = _build_projection_order(
+                        head_emb_t, tail_emb_t, generator, ctx.self_embedding
+                    )
 
                 indices = torch.arange(n_edges, dtype=torch.long, device=resolved_device)
                 if pad_tensor is not None:
@@ -374,22 +363,22 @@ def optimize_layout_euclidean(
                     c_tail = tail_t[safe_idx]
                     c_weight = torch.where(valid, weight_t[safe_idx], 0.0)
 
-                    if neg_rate > 0:
-                        if use_hard_neg:
+                    if ctx.neg_rate > 0:
+                        if ctx.use_hard_neg:
                             offsets = torch.randint(
                                 0,
-                                window_size,
-                                (chunk_size, neg_rate),
+                                ctx.window_size,
+                                (chunk_size, ctx.neg_rate),
                                 generator=generator,
                                 device=resolved_device,
                             )
-                            lo = torch.clamp(head_ranks[c_head] - window_size // 2, 0, n_tail - window_size)
+                            lo = torch.clamp(head_ranks[c_head] - ctx.window_size // 2, 0, n_tail - ctx.window_size)
                             j_s = sorted_nodes[lo[:, None] + offsets]
                         else:
                             j_s = torch.randint(
                                 0,
                                 n_tail,
-                                (chunk_size, neg_rate),
+                                (chunk_size, ctx.neg_rate),
                                 generator=generator,
                                 device=resolved_device,
                             )
@@ -406,14 +395,14 @@ def optimize_layout_euclidean(
                         neg_scale=cur_neg_scale,
                     )
                     head_emb_t.index_add_(0, c_head, alpha_t * f_head)
-                    if move_other_flag:
+                    if ctx.move_other:
                         head_emb_t.index_add_(0, c_tail, alpha_t * f_tail)
 
         return head_emb_t.cpu().numpy().astype(np.float32, copy=False)
 
     # Vertex-decoupled Force-accumulating Adam or Momentum
     attr_fn = _maybe_compile(
-        functools.partial(_compute_attr_forces, a=float(a), b=float(b), move_other=move_other_flag),
+        functools.partial(_compute_attr_forces, a=float(a), b=float(b), move_other=ctx.move_other),
         resolved_device,
         n_edges,
     )
@@ -423,7 +412,7 @@ def optimize_layout_euclidean(
             a=float(a),
             b=float(b),
             gamma=float(gamma),
-            include_self_check=self_emb_flag,
+            include_self_check=ctx.self_embedding,
         ),
         resolved_device,
         n_edges,
@@ -433,32 +422,22 @@ def optimize_layout_euclidean(
     chunk_size = max(1, chunk_size)
     v_chunk = min(n_head, 65_536)
 
-    k_rep = min(max(neg_rate * 2, 10), 20) if neg_rate > 0 else 0
+    k_rep = ctx.k_rep
     if k_rep > 0:
-        node_out_weight = compute_node_out_weight(head_arr, weight_arr, n_head)
-        rep_weights_t = torch.tensor(
-            node_out_weight * (float(neg_rate) / float(k_rep)),
-            dtype=torch.float32,
-            device=resolved_device,
-        )
+        rep_weights_t = torch.tensor(ctx.rep_weights, dtype=torch.float32, device=resolved_device)
         all_v_ids_t = torch.arange(n_head, dtype=torch.long, device=resolved_device)
 
     forces = torch.zeros_like(head_emb_t)
-    if opt == "adam":
+    if ctx.optimizer == "adam":
         m = torch.zeros_like(head_emb_t)
         v = torch.zeros_like(head_emb_t)
     else:
         velocity = torch.zeros_like(head_emb_t)
-        node_weight_sum = torch.tensor(
-            compute_node_weight_sum(head_arr, tail_arr, weight_arr, n_head, move_other_flag),
-            dtype=torch.float32,
-            device=resolved_device,
-        )[:, None]
-        momentum_schedule = create_momentum_schedule(n_epochs_int)
+        node_weight_sum = torch.tensor(ctx.node_weight_sum, dtype=torch.float32, device=resolved_device)[:, None]
 
     with torch.no_grad():
-        for epoch in tqdm(range(n_epochs_int), **progress_kwds):
-            alpha_t = float(alpha_schedule[epoch])
+        for epoch in tqdm(range(ctx.n_epochs), **ctx.progress_kwds):
+            alpha_t = float(ctx.alpha_schedule[epoch])
             forces.zero_()
 
             # Pass 1: Attractive edge pass
@@ -474,41 +453,43 @@ def optimize_layout_euclidean(
                     edge_weights=weight_t[start:end],
                 )
                 forces.index_add_(0, c_head, f_head)
-                if move_other_flag:
+                if ctx.move_other:
                     forces.index_add_(0, c_tail, f_tail)
 
             # Pass 2: Vertex-decoupled repulsion (zero scatter-add)
             if k_rep > 0:
-                if use_hard_neg:
-                    sorted_nodes, head_ranks = _build_projection_order(head_emb_t, tail_emb_t, generator, self_emb_flag)
-                    if adapt_active and 10 <= epoch <= n_epochs_int // 2 and epoch % 10 == 0:
-                        ratio = sample_negative_force_ratio(
+                if ctx.use_hard_neg:
+                    sorted_nodes, head_ranks = _build_projection_order(
+                        head_emb_t, tail_emb_t, generator, ctx.self_embedding
+                    )
+                    if ctx.adapt_active and 10 <= epoch <= ctx.n_epochs // 2 and epoch % 10 == 0:
+                        cur_neg_scale, anchor_neg_ratio = adapt_neg_scale_step(
                             head_emb_t.cpu().numpy(),
-                            sorted_nodes.cpu().numpy().astype(np.int32),
-                            window_size,
+                            cur_neg_scale,
+                            prior_neg_scale,
+                            anchor_neg_ratio,
+                            ctx.window_size,
                             float(a),
                             float(b),
                             float(gamma),
                             adapt_rng,
-                            n_sources=int(negative_sample_scale_adaptation_samples),
-                        )
-                        cur_neg_scale, anchor_neg_ratio = update_adaptive_negative_scale(
-                            cur_neg_scale, prior_neg_scale, anchor_neg_ratio, ratio
+                            ctx.adapt_samples,
+                            sorted_nodes=sorted_nodes.cpu().numpy().astype(np.int32),
                         )
 
                 for vs in range(0, n_head, v_chunk):
                     ve = min(vs + v_chunk, n_head)
                     cur_v = ve - vs
                     v_ids = all_v_ids_t[vs:ve]
-                    if use_hard_neg:
+                    if ctx.use_hard_neg:
                         offsets = torch.randint(
                             0,
-                            window_size,
+                            ctx.window_size,
                             (cur_v, k_rep),
                             generator=generator,
                             device=resolved_device,
                         )
-                        lo = torch.clamp(head_ranks[v_ids] - window_size // 2, 0, n_tail - window_size)
+                        lo = torch.clamp(head_ranks[v_ids] - ctx.window_size // 2, 0, n_tail - ctx.window_size)
                         j_s = sorted_nodes[lo[:, None] + offsets]
                     else:
                         j_s = torch.randint(
@@ -528,7 +509,7 @@ def optimize_layout_euclidean(
                     )
                     forces[vs:ve].add_(f_rep)
 
-            if opt == "adam":
+            if ctx.optimizer == "adam":
                 active = forces != 0.0
                 m = torch.where(active, ADAM_BETA1 * m + (1.0 - ADAM_BETA1) * forces, m)
                 v = torch.where(active, ADAM_BETA2 * v + (1.0 - ADAM_BETA2) * (forces * forces), v)
@@ -537,7 +518,7 @@ def optimize_layout_euclidean(
                 step = torch.where(active, alpha_t * m_hat / (torch.sqrt(v_hat) + ADAM_EPSILON), 0.0)
                 head_emb_t.add_(step)
             else:
-                mu_t = float(momentum_schedule[epoch])
+                mu_t = float(ctx.momentum_schedule[epoch])
                 scaled_forces = forces / node_weight_sum
                 velocity.mul_(mu_t).add_(alpha_t * scaled_forces)
                 head_emb_t.add_(velocity)

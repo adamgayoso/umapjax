@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
@@ -263,3 +264,167 @@ def normalize_tqdm_kwds(verbose: bool, tqdm_kwds: dict | None) -> dict:
     kwds.setdefault("disable", not verbose)
     kwds.setdefault("desc", "Epochs completed")
     return kwds
+
+
+def compute_repulsion_params(
+    head: np.ndarray,
+    weight: np.ndarray,
+    n_head: int,
+    neg_rate: int,
+) -> tuple[int, np.ndarray]:
+    """Compute vertex-decoupled repulsion sample count ``k_rep`` and per-vertex weights."""
+    k_rep = min(max(neg_rate * 2, 10), 20) if neg_rate > 0 else 0
+    if k_rep <= 0:
+        return 0, np.zeros((n_head,), dtype=np.float32)
+    node_out_weight = compute_node_out_weight(head, weight, n_head)
+    rep_weights = (node_out_weight * (float(neg_rate) / float(k_rep))).astype(np.float32)
+    return k_rep, rep_weights
+
+
+@dataclass(frozen=True)
+class LayoutContext:
+    """Normalized inputs, schedules, and configuration shared by layout backends."""
+
+    optimizer: OptimizerType
+    self_embedding: bool
+    move_other: bool
+    head: np.ndarray
+    tail: np.ndarray
+    weight: np.ndarray
+    n_head: int
+    n_tail: int
+    n_edges: int
+    n_epochs: int
+    seed: int
+    neg_rate: int
+    k_rep: int
+    rep_weights: np.ndarray
+    node_weight_sum: np.ndarray
+    alpha_schedule: np.ndarray
+    momentum_schedule: np.ndarray
+    use_hard_neg: bool
+    window_size: int
+    init_neg_scale: float
+    adapt_active: bool
+    adapt_samples: int
+    progress_kwds: dict
+
+
+def prepare_layout_context(
+    head_embedding: np.ndarray,
+    tail_embedding: np.ndarray,
+    head: np.ndarray,
+    tail: np.ndarray,
+    weight: np.ndarray,
+    n_epochs: int,
+    rng_state: np.ndarray,
+    initial_alpha: float,
+    negative_sample_rate: float,
+    optimizer: str,
+    negative_selection_range: int | None,
+    negative_sample_scale: float | None,
+    negative_sample_scale_adaptation_samples: int,
+    self_embedding: bool | None,
+    move_other: bool | None,
+    good_initialization: bool,
+    verbose: bool,
+    tqdm_kwds: dict | None,
+) -> LayoutContext:
+    """Validate and prepare shared state for all layout optimization backends."""
+    n_epochs_int = int(n_epochs)
+    opt = resolve_optimizer(optimizer)
+    self_emb_flag = resolve_self_embedding(head_embedding, tail_embedding, self_embedding)
+    move_other_flag = resolve_move_other(head_embedding, tail_embedding, move_other, self_emb_flag)
+
+    n_head = head_embedding.shape[0]
+    n_tail = tail_embedding.shape[0]
+    if move_other_flag and not self_emb_flag and n_head != n_tail:
+        raise ValueError(
+            "move_other=True requires self_embedding=True or equal head_embedding and tail_embedding lengths."
+        )
+
+    head_arr, tail_arr, weight_arr = prepare_edges(head, tail, weight, n_epochs_int, sort_by_head=(opt != "sgd"))
+    seed = extract_seed(rng_state)
+    neg_rate = max(0, int(negative_sample_rate))
+    k_rep, rep_weights = compute_repulsion_params(head_arr, weight_arr, n_head, neg_rate)
+    node_weight_sum = (
+        compute_node_weight_sum(head_arr, tail_arr, weight_arr, n_head, move_other_flag)
+        if opt == "momentum"
+        else np.ones((n_head,), dtype=np.float32)
+    )
+    alpha_schedule = create_alpha_schedule(opt, n_epochs_int, initial_alpha, good_initialization)
+    momentum_schedule = (
+        create_momentum_schedule(n_epochs_int) if opt == "momentum" else np.zeros((0,), dtype=np.float32)
+    )
+    use_hard_neg, window_size, init_neg_scale = compute_negative_selection_params(
+        n_tail, negative_selection_range, negative_sample_scale
+    )
+    adapt_samples = int(negative_sample_scale_adaptation_samples)
+    adapt_active = (
+        use_hard_neg
+        and self_emb_flag
+        and adapt_samples > 0
+        and negative_sample_scale is None
+        and opt != "sgd"
+        and n_epochs_int >= 20
+        and k_rep > 0
+    )
+
+    return LayoutContext(
+        optimizer=opt,
+        self_embedding=self_emb_flag,
+        move_other=move_other_flag,
+        head=head_arr,
+        tail=tail_arr,
+        weight=weight_arr,
+        n_head=n_head,
+        n_tail=n_tail,
+        n_edges=weight_arr.shape[0],
+        n_epochs=n_epochs_int,
+        seed=seed,
+        neg_rate=neg_rate,
+        k_rep=k_rep,
+        rep_weights=rep_weights,
+        node_weight_sum=node_weight_sum,
+        alpha_schedule=alpha_schedule,
+        momentum_schedule=momentum_schedule,
+        use_hard_neg=use_hard_neg,
+        window_size=window_size,
+        init_neg_scale=init_neg_scale,
+        adapt_active=adapt_active,
+        adapt_samples=adapt_samples,
+        progress_kwds=normalize_tqdm_kwds(verbose, tqdm_kwds),
+    )
+
+
+def adapt_neg_scale_step(
+    head_emb_np: np.ndarray,
+    cur_scale: float,
+    prior_scale: float,
+    anchor: float,
+    window_size: int,
+    a: float,
+    b: float,
+    gamma: float,
+    adapt_rng: np.random.RandomState,
+    n_adapt_samples: int,
+    sorted_nodes: np.ndarray | None = None,
+) -> tuple[float, float]:
+    """Adapt hard-negative repulsion multiplier from a sampled random projection."""
+    if sorted_nodes is None:
+        u = adapt_rng.randn(head_emb_np.shape[1]).astype(np.float32)
+        norm = float(np.linalg.norm(u))
+        if norm > 0.0:
+            u /= norm
+        sorted_nodes = np.argsort(head_emb_np @ u).astype(np.int32)
+    ratio = sample_negative_force_ratio(
+        head_emb_np,
+        sorted_nodes,
+        window_size,
+        a,
+        b,
+        gamma,
+        adapt_rng,
+        n_sources=n_adapt_samples,
+    )
+    return update_adaptive_negative_scale(cur_scale, prior_scale, anchor, ratio)

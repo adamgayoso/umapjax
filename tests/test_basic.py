@@ -209,3 +209,70 @@ def test_transform_out_of_sample(nn_backend: str, layout_backend: str):
     _, idx = nn.kneighbors(emb_test)
     acc = float(np.mean(y_train[idx.ravel()] == y_test))
     assert acc > 0.85, f"Out-of-sample 1-NN accuracy {acc:.3f} too low for nn={nn_backend}, layout={layout_backend}"
+
+
+def test_default_auto_layout_backend_and_n_components_3():
+    """Default layout_backend='auto' resolves to an installed backend and supports n_components=3."""
+    from umapjax._core import _resolve_layout_backend
+
+    resolved = _resolve_layout_backend("auto")
+    assert resolved in AVAILABLE_LAYOUT_BACKENDS
+
+    X, _ = make_blobs(n_samples=120, n_features=10, centers=3, random_state=42)
+    X = X.astype(np.float32)
+    model = umapjax.UmapJax(n_neighbors=10, n_components=3, n_epochs=40, random_state=42)
+    assert model.layout_backend == "auto"
+    emb = model.fit_transform(X)
+    assert emb.shape == (120, 3)
+    assert emb.dtype == np.float32
+    assert np.all(np.isfinite(emb))
+
+
+def test_empty_graph_simplicial_set_embedding():
+    """simplicial_set_embedding handles an empty graph without raising on graph.data.max()."""
+    import scipy.sparse as sp
+
+    from umapjax._core import simplicial_set_embedding
+
+    X = np.random.default_rng(0).normal(size=(20, 5)).astype(np.float32)
+    empty_graph = sp.coo_matrix((20, 20), dtype=np.float32)
+    emb, aux = simplicial_set_embedding(
+        data=X,
+        graph=empty_graph,
+        n_components=2,
+        initial_alpha=1.0,
+        a=1.5,
+        b=0.9,
+        gamma=1.0,
+        negative_sample_rate=5,
+        n_epochs=50,
+        init="random",
+        random_state=np.random.RandomState(0),
+        metric="euclidean",
+        metric_kwds=None,
+    )
+    assert emb.shape == (20, 2)
+    assert np.all(np.isfinite(emb))
+    assert aux == {}
+
+
+def test_transform_mode_graph_and_sparse_fallback_warning():
+    """Test transform_mode='graph' and sparse X fallback warning for accelerator k-NN."""
+    import scipy.sparse as sp
+
+    X, _ = make_blobs(n_samples=120, n_features=8, centers=3, random_state=7)
+    X_sparse = sp.csr_matrix(X.astype(np.float32))
+
+    model = umapjax.UmapJax(
+        n_neighbors=10,
+        n_epochs=40,
+        nearest_neighbor_backend="jax",
+        transform_mode="graph",
+        random_state=7,
+    )
+    with pytest.warns(UserWarning, match="does not support sparse matrices or unique=True"):
+        model.fit(X_sparse[:100])
+
+    out_graph = model.transform(X_sparse[100:])
+    assert sp.issparse(out_graph)
+    assert out_graph.shape == (20, 100)

@@ -22,19 +22,9 @@ from umapjax.layouts._common import (
     ADAM_BETA1,
     ADAM_BETA2,
     ADAM_EPSILON,
-    compute_negative_selection_params,
-    compute_node_out_weight,
-    compute_node_weight_sum,
-    create_alpha_schedule,
-    create_momentum_schedule,
-    extract_seed,
-    normalize_tqdm_kwds,
-    prepare_edges,
-    resolve_move_other,
-    resolve_optimizer,
-    resolve_self_embedding,
-    sample_negative_force_ratio,
-    update_adaptive_negative_scale,
+    LayoutContext,
+    adapt_neg_scale_step,
+    prepare_layout_context,
 )
 
 
@@ -123,7 +113,6 @@ def _compute_vertex_repulsion(
         "b",
         "gamma",
         "move_other",
-        "smooth_clip",
         "include_self_check",
     ),
 )
@@ -139,7 +128,6 @@ def _compute_chunk_forces(
     b: float,
     gamma: float,
     move_other: bool,
-    smooth_clip: bool,
     include_self_check: bool,
 ) -> tuple[Float[Array, " chunk_size n_components"], Float[Array, " chunk_size n_components"]]:
     """Compute weighted attractive and repulsive forces for a chunk of edges (SGD)."""
@@ -153,7 +141,7 @@ def _compute_chunk_forces(
         (-2.0 * a * b * jnp.power(d2_nz, b - 1.0)) / (a * jnp.power(d2_nz, b) + 1.0),
         0.0,
     )
-    grad_attr = attr_coeff * diff_attr if smooth_clip else jnp.clip(attr_coeff * diff_attr, -4.0, 4.0)
+    grad_attr = jnp.clip(attr_coeff * diff_attr, -4.0, 4.0)
 
     if j_s.shape[1] > 0:
         neg = tail_embedding[j_s]
@@ -197,64 +185,18 @@ def _build_projection_order(
     return sorted_nodes, rank
 
 
-def _adapt_neg_scale_step(
-    head_emb_np: np.ndarray,
-    cur_scale: float,
-    prior_scale: float,
-    anchor: float,
-    window_size: int,
-    a: float,
-    b: float,
-    gamma: float,
-    adapt_rng: np.random.RandomState,
-    n_adapt_samples: int,
-) -> tuple[float, float]:
-    """Adapt hard-negative repulsion multiplier from a sampled random projection."""
-    u = adapt_rng.randn(head_emb_np.shape[1]).astype(np.float32)
-    norm = float(np.linalg.norm(u))
-    if norm > 0.0:
-        u /= norm
-    sorted_nodes = np.argsort(head_emb_np @ u).astype(np.int32)
-    ratio = sample_negative_force_ratio(
-        head_emb_np,
-        sorted_nodes,
-        window_size,
-        a,
-        b,
-        gamma,
-        adapt_rng,
-        n_sources=n_adapt_samples,
-    )
-    return update_adaptive_negative_scale(cur_scale, prior_scale, anchor, ratio)
-
-
 def _optimize_force_accumulating(
     head_embedding: Float[np.ndarray, " n_head n_components"],
     tail_embedding: Float[np.ndarray, " n_tail n_components"],
-    head: Int[np.ndarray, " n_edges"],
-    tail: Int[np.ndarray, " n_edges"],
-    weight: Float[np.ndarray, " n_edges"],
-    n_epochs: int,
+    ctx: LayoutContext,
     a: float,
     b: float,
-    seed: int,
     gamma: float,
-    alpha_schedule: np.ndarray,
-    momentum_schedule: np.ndarray,
-    negative_sample_rate: int,
     batch_size: int | None,
-    optimizer: Literal["adam", "momentum"],
-    negative_selection_range: int | None,
-    negative_sample_scale: float | None,
-    negative_sample_scale_adaptation_samples: int,
-    self_embedding: bool,
-    move_other: bool,
     verbose: bool,
-    tqdm_kwds: dict | None,
 ) -> Float[np.ndarray, " n_head n_components"]:
-    n_head = head_embedding.shape[0]
-    n_tail = tail_embedding.shape[0]
-    n_edges = weight.shape[0]
+    n_head, n_tail, n_edges = ctx.n_head, ctx.n_tail, ctx.n_edges
+    head, tail, weight = ctx.head, ctx.tail, ctx.weight
 
     chunk_size = int(batch_size) if batch_size is not None else min(n_edges, 262_144)
     chunk_size = max(1, chunk_size)
@@ -269,44 +211,30 @@ def _optimize_force_accumulating(
     head_chunks = jnp.asarray(head.reshape(n_chunks, chunk_size))
     tail_chunks = jnp.asarray(tail.reshape(n_chunks, chunk_size))
     weight_chunks = jnp.asarray(weight.reshape(n_chunks, chunk_size))
+    node_weight_sum_jnp = jnp.asarray(ctx.node_weight_sum, dtype=jnp.float32)[:, None]
 
-    node_out_weight = compute_node_out_weight(head, weight, n_head)
-    node_weight_sum_jnp = jnp.asarray(
-        compute_node_weight_sum(head, tail, weight, n_head, move_other), dtype=jnp.float32
-    )[:, None]
-
-    k_rep = min(max(negative_sample_rate * 2, 10), 20) if negative_sample_rate > 0 else 0
-    rep_weights_np = (
-        (node_out_weight * (float(negative_sample_rate) / float(k_rep))).astype(np.float32)
-        if k_rep > 0
-        else np.zeros((n_head,), dtype=np.float32)
-    )
-
+    k_rep = ctx.k_rep
     v_chunk = min(n_head, 65_536)
     n_v_chunks = int(np.ceil(n_head / v_chunk))
     v_pad = n_v_chunks * v_chunk - n_head
     v_ids_padded = np.arange(n_head, dtype=np.int32)
     if v_pad > 0:
         v_ids_padded = np.concatenate([v_ids_padded, np.zeros((v_pad,), dtype=np.int32)])
-        rep_weights_padded = np.concatenate([rep_weights_np, np.zeros((v_pad,), dtype=np.float32)])
+        rep_weights_padded = np.concatenate([ctx.rep_weights, np.zeros((v_pad,), dtype=np.float32)])
     else:
-        rep_weights_padded = rep_weights_np
+        rep_weights_padded = ctx.rep_weights
     v_id_chunks = jnp.asarray(v_ids_padded.reshape(n_v_chunks, v_chunk))
     rep_w_chunks = jnp.asarray(rep_weights_padded.reshape(n_v_chunks, v_chunk))
 
     head_emb_jnp = jnp.asarray(head_embedding, dtype=jnp.float32)
-    tail_emb_fixed = None if self_embedding else jnp.asarray(tail_embedding, dtype=jnp.float32)
-
-    use_hard_neg, window_size, init_neg_scale = compute_negative_selection_params(
-        n_tail, negative_selection_range, negative_sample_scale
-    )
-    alpha_sched_jnp = jnp.asarray(alpha_schedule, dtype=jnp.float32)
-    mom_sched_jnp = jnp.asarray(momentum_schedule, dtype=jnp.float32)
+    tail_emb_fixed = None if ctx.self_embedding else jnp.asarray(tail_embedding, dtype=jnp.float32)
+    alpha_sched_jnp = jnp.asarray(ctx.alpha_schedule, dtype=jnp.float32)
+    mom_sched_jnp = jnp.asarray(ctx.momentum_schedule, dtype=jnp.float32)
 
     @jax.jit
     def _step_epoch(n: int, state: _ForceOptState) -> _ForceOptState:
         curr_head = state.head_embedding
-        curr_tail = curr_head if self_embedding else tail_emb_fixed
+        curr_tail = curr_head if ctx.self_embedding else tail_emb_fixed
         key, proj_key, rep_key = jax.random.split(state.key, 3)
 
         # Pass 1: Attractive edge pass
@@ -320,10 +248,10 @@ def _optimize_force_accumulating(
                 c_weight,
                 a=a,
                 b=b,
-                move_other=move_other,
+                move_other=ctx.move_other,
             )
             forces_acc = forces_acc + jax.ops.segment_sum(f_head, c_head, num_segments=n_head, indices_are_sorted=True)
-            if move_other:
+            if ctx.move_other:
                 forces_acc = forces_acc.at[c_tail].add(f_tail)
             return forces_acc, None
 
@@ -335,8 +263,8 @@ def _optimize_force_accumulating(
 
         # Pass 2: Vertex-decoupled repulsion (zero scatter-add)
         if k_rep > 0:
-            if use_hard_neg:
-                sorted_nodes, head_ranks = _build_projection_order(curr_head, curr_tail, proj_key, self_embedding)
+            if ctx.use_hard_neg:
+                sorted_nodes, head_ranks = _build_projection_order(curr_head, curr_tail, proj_key, ctx.self_embedding)
             else:
                 sorted_nodes = None
                 head_ranks = None
@@ -344,9 +272,9 @@ def _optimize_force_accumulating(
             def _rep_chunk(chunk_key, v_inputs):
                 v_ids, r_w = v_inputs
                 chunk_key, subkey = jax.random.split(chunk_key)
-                if use_hard_neg:
-                    offsets = jax.random.randint(subkey, (v_chunk, k_rep), 0, window_size)
-                    lo = jnp.clip(head_ranks[v_ids] - window_size // 2, 0, n_tail - window_size)
+                if ctx.use_hard_neg:
+                    offsets = jax.random.randint(subkey, (v_chunk, k_rep), 0, ctx.window_size)
+                    lo = jnp.clip(head_ranks[v_ids] - ctx.window_size // 2, 0, n_tail - ctx.window_size)
                     j_s = sorted_nodes[lo[:, None] + offsets]
                 else:
                     j_s = jax.random.randint(subkey, (v_chunk, k_rep), 0, n_tail)
@@ -360,7 +288,7 @@ def _optimize_force_accumulating(
                     a=a,
                     b=b,
                     gamma=gamma,
-                    include_self_check=self_embedding,
+                    include_self_check=ctx.self_embedding,
                 )
                 return chunk_key, f_rep
 
@@ -372,7 +300,7 @@ def _optimize_force_accumulating(
             forces = forces + f_rep_all
 
         alpha_t = alpha_sched_jnp[n]
-        if optimizer == "adam":
+        if ctx.optimizer == "adam":
             active = forces != 0.0
             m_new = jnp.where(
                 active,
@@ -401,71 +329,62 @@ def _optimize_force_accumulating(
         head_embedding=head_emb_jnp,
         m=jnp.zeros_like(head_emb_jnp),
         v=jnp.zeros_like(head_emb_jnp),
-        key=jax.random.PRNGKey(seed),
-        neg_scale=jnp.asarray(init_neg_scale, dtype=jnp.float32),
-    )
-
-    adapt_active = (
-        use_hard_neg
-        and self_embedding
-        and negative_sample_scale_adaptation_samples > 0
-        and negative_sample_scale is None
-        and n_epochs >= 20
-        and k_rep > 0
+        key=jax.random.PRNGKey(ctx.seed),
+        neg_scale=jnp.asarray(ctx.init_neg_scale, dtype=jnp.float32),
     )
 
     if verbose:
-        cur_scale = init_neg_scale
-        prior_scale = init_neg_scale
+        cur_scale = ctx.init_neg_scale
+        prior_scale = ctx.init_neg_scale
         anchor = -1.0
-        adapt_rng = np.random.RandomState(42)
-        for epoch in tqdm(range(n_epochs), **normalize_tqdm_kwds(verbose, tqdm_kwds)):
-            if adapt_active and 10 <= epoch <= n_epochs // 2 and epoch % 10 == 0:
+        adapt_rng = np.random.RandomState(ctx.seed)
+        for epoch in tqdm(range(ctx.n_epochs), **ctx.progress_kwds):
+            if ctx.adapt_active and 10 <= epoch <= ctx.n_epochs // 2 and epoch % 10 == 0:
                 emb_np = np.array(jax.device_get(state.head_embedding), dtype=np.float32)
-                cur_scale, anchor = _adapt_neg_scale_step(
+                cur_scale, anchor = adapt_neg_scale_step(
                     emb_np,
                     cur_scale,
                     prior_scale,
                     anchor,
-                    window_size,
+                    ctx.window_size,
                     a,
                     b,
                     gamma,
                     adapt_rng,
-                    negative_sample_scale_adaptation_samples,
+                    ctx.adapt_samples,
                 )
                 state = state._replace(neg_scale=jnp.asarray(cur_scale, dtype=jnp.float32))
             state = _step_epoch(epoch, state)
-    elif adapt_active:
-        cur_scale = init_neg_scale
-        prior_scale = init_neg_scale
+    elif ctx.adapt_active:
+        cur_scale = ctx.init_neg_scale
+        prior_scale = ctx.init_neg_scale
         anchor = -1.0
-        adapt_rng = np.random.RandomState(42)
-        half_epochs = n_epochs // 2
+        adapt_rng = np.random.RandomState(ctx.seed)
+        half_epochs = ctx.n_epochs // 2
         seg_start = 0
         while seg_start < half_epochs:
             seg_end = min(seg_start + 10, half_epochs)
             state = jax.lax.fori_loop(seg_start, seg_end, _step_epoch, state)
             if seg_end >= 10:
                 emb_np = np.array(jax.device_get(state.head_embedding), dtype=np.float32)
-                cur_scale, anchor = _adapt_neg_scale_step(
+                cur_scale, anchor = adapt_neg_scale_step(
                     emb_np,
                     cur_scale,
                     prior_scale,
                     anchor,
-                    window_size,
+                    ctx.window_size,
                     a,
                     b,
                     gamma,
                     adapt_rng,
-                    negative_sample_scale_adaptation_samples,
+                    ctx.adapt_samples,
                 )
                 state = state._replace(neg_scale=jnp.asarray(cur_scale, dtype=jnp.float32))
             seg_start = seg_end
-        if half_epochs < n_epochs:
-            state = jax.lax.fori_loop(half_epochs, n_epochs, _step_epoch, state)
+        if half_epochs < ctx.n_epochs:
+            state = jax.lax.fori_loop(half_epochs, ctx.n_epochs, _step_epoch, state)
     else:
-        state = jax.lax.fori_loop(0, n_epochs, _step_epoch, state)
+        state = jax.lax.fori_loop(0, ctx.n_epochs, _step_epoch, state)
 
     return np.array(jax.device_get(state.head_embedding), dtype=np.float32)
 
@@ -473,27 +392,14 @@ def _optimize_force_accumulating(
 def _optimize_sgd(
     head_embedding: Float[np.ndarray, " n_head n_components"],
     tail_embedding: Float[np.ndarray, " n_tail n_components"],
-    head: Int[np.ndarray, " n_edges"],
-    tail: Int[np.ndarray, " n_edges"],
-    weight: Float[np.ndarray, " n_edges"],
-    n_epochs: int,
+    ctx: LayoutContext,
     a: float,
     b: float,
-    seed: int,
     gamma: float,
-    alpha_schedule: np.ndarray,
-    negative_sample_rate: int,
     batch_size: int | None,
-    negative_selection_range: int | None,
-    negative_sample_scale: float | None,
-    self_embedding: bool,
-    move_other: bool,
     verbose: bool,
-    tqdm_kwds: dict | None,
 ) -> Float[np.ndarray, " n_head n_components"]:
-    n_head = head_embedding.shape[0]
-    n_tail = tail_embedding.shape[0]
-    n_edges = weight.shape[0]
+    n_head, n_tail, n_edges = ctx.n_head, ctx.n_tail, ctx.n_edges
 
     chunk_size = int(batch_size) if batch_size is not None else min(n_head, n_edges)
     chunk_size = max(1, chunk_size)
@@ -501,26 +407,23 @@ def _optimize_sgd(
     padding_len = n_batches * chunk_size - n_edges
 
     head_emb_jnp = jnp.asarray(head_embedding, dtype=jnp.float32)
-    tail_emb_fixed = None if self_embedding else jnp.asarray(tail_embedding, dtype=jnp.float32)
-    head_jnp = jnp.asarray(head)
-    tail_jnp = jnp.asarray(tail)
-    weight_jnp = jnp.asarray(weight)
+    tail_emb_fixed = None if ctx.self_embedding else jnp.asarray(tail_embedding, dtype=jnp.float32)
+    head_jnp = jnp.asarray(ctx.head)
+    tail_jnp = jnp.asarray(ctx.tail)
+    weight_jnp = jnp.asarray(ctx.weight)
 
-    use_hard_neg, window_size, neg_scale = compute_negative_selection_params(
-        n_tail, negative_selection_range, negative_sample_scale
-    )
-    neg_scale_jnp = jnp.asarray(neg_scale, dtype=jnp.float32)
-    alpha_sched_jnp = jnp.asarray(alpha_schedule, dtype=jnp.float32)
+    neg_scale_jnp = jnp.asarray(ctx.init_neg_scale, dtype=jnp.float32)
+    alpha_sched_jnp = jnp.asarray(ctx.alpha_schedule, dtype=jnp.float32)
 
     @jax.jit
     def _step_epoch(n: int, state: _SGDState) -> _SGDState:
         alpha_t = alpha_sched_jnp[n]
         key, perm_key, proj_key = jax.random.split(state.key, 3)
-        curr_tail = state.head_embedding if self_embedding else tail_emb_fixed
+        curr_tail = state.head_embedding if ctx.self_embedding else tail_emb_fixed
 
-        if use_hard_neg:
+        if ctx.use_hard_neg:
             sorted_nodes, head_ranks = _build_projection_order(
-                state.head_embedding, curr_tail, proj_key, self_embedding
+                state.head_embedding, curr_tail, proj_key, ctx.self_embedding
             )
         else:
             sorted_nodes = None
@@ -533,7 +436,7 @@ def _optimize_sgd(
 
         def _batch(carry, batch_indices):
             curr_head_emb, batch_key = carry
-            batch_tail_emb = curr_head_emb if self_embedding else tail_emb_fixed
+            batch_tail_emb = curr_head_emb if ctx.self_embedding else tail_emb_fixed
             batch_key, subkey = jax.random.split(batch_key)
 
             valid = batch_indices != -1
@@ -542,12 +445,12 @@ def _optimize_sgd(
             c_tail = tail_jnp[safe_idx]
             c_weight = jnp.where(valid, weight_jnp[safe_idx], 0.0)
 
-            if use_hard_neg:
-                offsets = jax.random.randint(subkey, (chunk_size, negative_sample_rate), 0, window_size)
-                lo = jnp.clip(head_ranks[c_head] - window_size // 2, 0, n_tail - window_size)
+            if ctx.use_hard_neg:
+                offsets = jax.random.randint(subkey, (chunk_size, ctx.neg_rate), 0, ctx.window_size)
+                lo = jnp.clip(head_ranks[c_head] - ctx.window_size // 2, 0, n_tail - ctx.window_size)
                 j_s = sorted_nodes[lo[:, None] + offsets]
             else:
-                j_s = jax.random.randint(subkey, (chunk_size, negative_sample_rate), 0, n_tail)
+                j_s = jax.random.randint(subkey, (chunk_size, ctx.neg_rate), 0, n_tail)
 
             f_head, f_tail = _compute_chunk_forces(
                 curr_head_emb,
@@ -560,25 +463,24 @@ def _optimize_sgd(
                 a=a,
                 b=b,
                 gamma=gamma,
-                move_other=move_other,
-                smooth_clip=False,
-                include_self_check=self_embedding,
+                move_other=ctx.move_other,
+                include_self_check=ctx.self_embedding,
             )
             curr_head_emb = curr_head_emb.at[c_head].add(alpha_t * f_head)
-            if move_other:
+            if ctx.move_other:
                 curr_head_emb = curr_head_emb.at[c_tail].add(alpha_t * f_tail)
             return (curr_head_emb, batch_key), None
 
         (new_head, key), _ = jax.lax.scan(_batch, (state.head_embedding, key), batched_indices)
         return _SGDState(head_embedding=new_head, key=key)
 
-    state = _SGDState(head_embedding=head_emb_jnp, key=jax.random.PRNGKey(seed))
+    state = _SGDState(head_embedding=head_emb_jnp, key=jax.random.PRNGKey(ctx.seed))
 
     if verbose:
-        for epoch in tqdm(range(n_epochs), **normalize_tqdm_kwds(verbose, tqdm_kwds)):
+        for epoch in tqdm(range(ctx.n_epochs), **ctx.progress_kwds):
             state = _step_epoch(epoch, state)
     else:
-        state = jax.lax.fori_loop(0, n_epochs, _step_epoch, state)
+        state = jax.lax.fori_loop(0, ctx.n_epochs, _step_epoch, state)
 
     return np.array(jax.device_get(state.head_embedding), dtype=np.float32)
 
@@ -678,63 +580,49 @@ def optimize_layout_euclidean(
         Optimized ``(n_samples, n_components)`` float32 NumPy array.
     """
     del device
-    n_epochs_int = int(n_epochs)
-    if n_epochs_int <= 0 or weight.shape[0] == 0:
+    if int(n_epochs) <= 0 or weight.shape[0] == 0:
         return np.asarray(head_embedding, dtype=np.float32).copy()
 
-    opt = resolve_optimizer(optimizer)
-    self_emb_flag = resolve_self_embedding(head_embedding, tail_embedding, self_embedding)
-    move_other_flag = resolve_move_other(head_embedding, tail_embedding, move_other, self_emb_flag)
-    head_arr, tail_arr, weight_arr = prepare_edges(head, tail, weight, n_epochs_int, sort_by_head=(opt != "sgd"))
-    seed = extract_seed(rng_state)
-    neg_rate = max(0, int(negative_sample_rate))
-    alpha_schedule = create_alpha_schedule(opt, n_epochs_int, initial_alpha, good_initialization)
+    ctx = prepare_layout_context(
+        head_embedding=head_embedding,
+        tail_embedding=tail_embedding,
+        head=head,
+        tail=tail,
+        weight=weight,
+        n_epochs=n_epochs,
+        rng_state=rng_state,
+        initial_alpha=initial_alpha,
+        negative_sample_rate=negative_sample_rate,
+        optimizer=optimizer,
+        negative_selection_range=negative_selection_range,
+        negative_sample_scale=negative_sample_scale,
+        negative_sample_scale_adaptation_samples=negative_sample_scale_adaptation_samples,
+        self_embedding=self_embedding,
+        move_other=move_other,
+        good_initialization=good_initialization,
+        verbose=verbose,
+        tqdm_kwds=tqdm_kwds,
+    )
 
-    if opt == "sgd":
+    if ctx.optimizer == "sgd":
         return _optimize_sgd(
             head_embedding=head_embedding,
             tail_embedding=tail_embedding,
-            head=head_arr,
-            tail=tail_arr,
-            weight=weight_arr,
-            n_epochs=n_epochs_int,
+            ctx=ctx,
             a=float(a),
             b=float(b),
-            seed=seed,
             gamma=float(gamma),
-            alpha_schedule=alpha_schedule,
-            negative_sample_rate=neg_rate,
             batch_size=batch_size,
-            negative_selection_range=negative_selection_range,
-            negative_sample_scale=negative_sample_scale,
-            self_embedding=self_emb_flag,
-            move_other=move_other_flag,
             verbose=verbose,
-            tqdm_kwds=tqdm_kwds,
         )
 
-    momentum_schedule = create_momentum_schedule(n_epochs_int)
     return _optimize_force_accumulating(
         head_embedding=head_embedding,
         tail_embedding=tail_embedding,
-        head=head_arr,
-        tail=tail_arr,
-        weight=weight_arr,
-        n_epochs=n_epochs_int,
+        ctx=ctx,
         a=float(a),
         b=float(b),
-        seed=seed,
         gamma=float(gamma),
-        alpha_schedule=alpha_schedule,
-        momentum_schedule=momentum_schedule,
-        negative_sample_rate=neg_rate,
         batch_size=batch_size,
-        optimizer=opt,
-        negative_selection_range=negative_selection_range,
-        negative_sample_scale=negative_sample_scale,
-        negative_sample_scale_adaptation_samples=int(negative_sample_scale_adaptation_samples),
-        self_embedding=self_emb_flag,
-        move_other=move_other_flag,
         verbose=verbose,
-        tqdm_kwds=tqdm_kwds,
     )
