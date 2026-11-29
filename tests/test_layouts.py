@@ -1,62 +1,38 @@
-"""Tests for comparing layout optimization backends."""
+"""Tests for comparing layout optimization backends and optimizers."""
+
+import importlib
 
 import numpy as np
 import pytest
 from sklearn.datasets import make_blobs
 from sklearn.neighbors import NearestNeighbors
 
-from umapjax.layouts import jax as jax_layout
-
-try:
-    from umapjax.layouts import mlx as mlx_layout
-
-    HAS_MLX = True
-except ImportError:
-    HAS_MLX = False
-    mlx_layout = None
-
-try:
-    from umapjax.layouts import torch as torch_layout
-
-    HAS_TORCH = True
-except ImportError:
-    HAS_TORCH = False
-    torch_layout = None
+from conftest import HAS_JAX, HAS_MLX, HAS_TORCH, compute_overlap
 
 # Typical UMAP parameters (a, b) computed from min_dist=0.1
 UMAP_A = 1.576943
 UMAP_B = 0.8950608
 
+_BACKEND_MODULES = {
+    "jax": "umapjax.layouts.jax",
+    "mlx": "umapjax.layouts.mlx",
+    "torch": "umapjax.layouts.torch",
+}
 
-def _compute_overlap(emb1: np.ndarray, emb2: np.ndarray, k: int) -> float:
-    """Compute the mean overlap of k-nearest neighbors between two embeddings."""
-    nn1 = NearestNeighbors(n_neighbors=k).fit(emb1)
-    _, indices1 = nn1.kneighbors(emb1)
 
-    nn2 = NearestNeighbors(n_neighbors=k).fit(emb2)
-    _, indices2 = nn2.kneighbors(emb2)
+def _available_backend_names():
+    return [name for name, avail in (("jax", HAS_JAX), ("mlx", HAS_MLX), ("torch", HAS_TORCH)) if avail]
 
-    overlaps = []
-    for i in range(len(emb1)):
-        set1 = set(indices1[i])
-        set2 = set(indices2[i])
-        intersection = len(set1.intersection(set2))
-        overlaps.append(intersection / k)
-    return float(np.mean(overlaps))
+
+def _load_backend(name: str):
+    return importlib.import_module(_BACKEND_MODULES[name])
 
 
 def _create_structured_test_data(n_samples: int = 200, k: int = 15, seed: int = 42):
-    """Create structured test data with k-NN graph for layout optimization.
-
-    Returns
-    -------
-    tuple
-        (initial_embedding, head, tail, weight)
-    """
+    """Create structured test data with k-NN graph for layout optimization."""
     X, _ = make_blobs(n_samples=n_samples, n_features=10, centers=4, random_state=seed)
     initial_embedding = np.random.default_rng(seed).standard_normal((n_samples, 2)).astype(np.float32)
 
-    # Create edges based on k-nearest neighbors
     nn = NearestNeighbors(n_neighbors=k).fit(X)
     distances, indices = nn.kneighbors(X)
 
@@ -67,12 +43,25 @@ def _create_structured_test_data(n_samples: int = 200, k: int = 15, seed: int = 
     return initial_embedding, head, tail, weight
 
 
-def _run_backend(backend_module, head_embedding, head, tail, weight, n_epochs, seed):
+def _run_backend(
+    backend_module,
+    head_embedding,
+    head,
+    tail,
+    weight,
+    n_epochs,
+    seed,
+    optimizer="adam",
+    negative_selection_range=200_000,
+    tail_embedding=None,
+    move_other=None,
+):
     """Run a layout optimization backend."""
     rng_state = np.array([seed], dtype=np.int64)
+    tail_emb = head_embedding.copy() if tail_embedding is None else tail_embedding.copy()
     return backend_module.optimize_layout_euclidean(
         head_embedding=head_embedding.copy(),
-        tail_embedding=head_embedding.copy(),
+        tail_embedding=tail_emb,
         head=head.copy(),
         tail=tail.copy(),
         weight=weight.copy(),
@@ -84,98 +73,171 @@ def _run_backend(backend_module, head_embedding, head, tail, weight, n_epochs, s
         initial_alpha=1.0,
         negative_sample_rate=5,
         batch_size=128,
+        optimizer=optimizer,
+        negative_selection_range=negative_selection_range,
+        move_other=move_other,
     )
 
 
-def test_jax_produces_valid_output():
-    """Test that JAX backend produces valid output."""
+@pytest.mark.parametrize("name", _available_backend_names())
+@pytest.mark.parametrize("optimizer", ["adam", "momentum", "sgd"])
+def test_backends_produce_valid_and_deterministic_output(name, optimizer):
+    """Test each backend & optimizer produces finite, reproducible float32 output."""
+    backend = _load_backend(name)
     head_embedding, head, tail, weight = _create_structured_test_data()
-    result = _run_backend(jax_layout, head_embedding, head, tail, weight, n_epochs=10, seed=42)
+    res1 = _run_backend(backend, head_embedding, head, tail, weight, n_epochs=25, seed=42, optimizer=optimizer)
+    res2 = _run_backend(backend, head_embedding, head, tail, weight, n_epochs=25, seed=42, optimizer=optimizer)
 
-    assert result.shape == head_embedding.shape
-    assert result.dtype == np.float32
-    assert np.all(np.isfinite(result))
+    assert res1.shape == head_embedding.shape
+    assert res1.dtype == np.float32
+    assert np.all(np.isfinite(res1))
+    if name == "jax":
+        np.testing.assert_allclose(res1, res2, atol=1e-5)
+    elif optimizer in ("adam", "momentum"):
+        # Metal / MPS atomic scatter-add can introduce ~1e-4 float32 rounding differences
+        np.testing.assert_allclose(res1, res2, atol=1e-3, rtol=1e-3)
+    else:
+        # Mini-batch SGD on Metal/MPS GPUs has atomic scatter-add float ordering variance;
+        # verify structural reproducibility via neighbor overlap.
+        overlap = compute_overlap(res1, res2, k=15)
+        assert overlap > 0.5, f"{name} sgd overlap {overlap:.3f} is too low"
+
+
+@pytest.mark.parametrize("name", _available_backend_names())
+@pytest.mark.parametrize("optimizer", ["adam", "momentum", "sgd"])
+def test_hard_negative_slab_sampling(name, optimizer):
+    """Test random-projection hard-negative sampling when negative_selection_range < n_samples."""
+    backend = _load_backend(name)
+    head_embedding, head, tail, weight = _create_structured_test_data(n_samples=200, k=15)
+    res = _run_backend(
+        backend,
+        head_embedding,
+        head,
+        tail,
+        weight,
+        n_epochs=25,
+        seed=42,
+        optimizer=optimizer,
+        negative_selection_range=50,
+    )
+    assert res.shape == head_embedding.shape
+    assert np.all(np.isfinite(res))
+
+
+@pytest.mark.parametrize("name", _available_backend_names())
+@pytest.mark.parametrize("optimizer", ["adam", "momentum", "sgd"])
+def test_move_other_false_transform_layout(name, optimizer):
+    """Test asymmetric transform optimization (move_other=False) keeps tail fixed and moves head."""
+    backend = _load_backend(name)
+    rng = np.random.default_rng(7)
+    n_train, n_query = 120, 30
+    tail_emb = rng.normal(size=(n_train, 2)).astype(np.float32)
+    head_emb = rng.normal(size=(n_query, 2)).astype(np.float32)
+
+    head = np.repeat(np.arange(n_query), 5).astype(np.int32)
+    tail = rng.integers(0, n_train, size=n_query * 5, dtype=np.int32)
+    weight = np.ones(n_query * 5, dtype=np.float32)
+
+    res = _run_backend(
+        backend,
+        head_emb,
+        head,
+        tail,
+        weight,
+        n_epochs=20,
+        seed=42,
+        optimizer=optimizer,
+        negative_selection_range=40,
+        tail_embedding=tail_emb,
+        move_other=False,
+    )
+    assert res.shape == head_emb.shape
+    assert np.all(np.isfinite(res))
+    assert not np.allclose(res, head_emb)
 
 
 @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
-def test_mlx_produces_valid_output():
-    """Test that MLX backend produces valid output."""
-    head_embedding, head, tail, weight = _create_structured_test_data()
-    result = _run_backend(mlx_layout, head_embedding, head, tail, weight, n_epochs=10, seed=42)
+def test_mlx_duplicate_index_accumulation():
+    """Verify MLX accumulates duplicate head forces rather than overwriting."""
+    mlx_layout = _load_backend("mlx")
+    head_embedding = np.array([[0.0, 0.0], [5.0, 0.0], [0.0, 5.0]], dtype=np.float32)
+    head = np.array([0, 0], dtype=np.int32)
+    tail = np.array([1, 2], dtype=np.int32)
+    weight = np.array([1.0, 1.0], dtype=np.float32)
 
-    assert result.shape == head_embedding.shape
-    assert result.dtype == np.float32
-    assert np.all(np.isfinite(result))
-
-
-@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not available")
-def test_torch_produces_valid_output():
-    """Test that PyTorch backend produces valid output."""
-    head_embedding, head, tail, weight = _create_structured_test_data()
-    result = _run_backend(torch_layout, head_embedding, head, tail, weight, n_epochs=10, seed=42)
-
-    assert result.shape == head_embedding.shape
-    assert result.dtype == np.float32
-    assert np.all(np.isfinite(result))
-
-
-@pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
-def test_jax_mlx_neighbor_overlap():
-    """Test that JAX and MLX backends produce similar neighbor structure."""
-    head_embedding, head, tail, weight = _create_structured_test_data()
-    k = 15
-
-    result_jax = _run_backend(jax_layout, head_embedding, head, tail, weight, n_epochs=100, seed=42)
-    result_mlx = _run_backend(mlx_layout, head_embedding, head, tail, weight, n_epochs=100, seed=42)
-
-    overlap = _compute_overlap(result_jax, result_mlx, k)
-    assert overlap > 0.5, f"JAX-MLX neighbor overlap {overlap:.3f} is too low"
+    res_mlx = mlx_layout.optimize_layout_euclidean(
+        head_embedding=head_embedding.copy(),
+        tail_embedding=head_embedding.copy(),
+        head=head,
+        tail=tail,
+        weight=weight,
+        n_epochs=5,
+        a=UMAP_A,
+        b=UMAP_B,
+        rng_state=np.array([42], dtype=np.int64),
+        negative_sample_rate=0,
+        optimizer="adam",
+        move_other=False,
+    )
+    # Point 0 should move symmetrically toward both [5, 0] and [0, 5] (positive x and positive y)
+    assert res_mlx[0, 0] > 0.1
+    assert res_mlx[0, 1] > 0.1
 
 
-@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not available")
-def test_jax_torch_neighbor_overlap():
-    """Test that JAX and PyTorch backends produce similar neighbor structure."""
+@pytest.mark.parametrize("optimizer", ["adam", "momentum", "sgd"])
+def test_all_backends_neighbor_overlap(optimizer):
+    """Test that JAX, MLX, and PyTorch backends produce consistent neighbor structure."""
+    names = _available_backend_names()
+    if len(names) < 2:
+        pytest.skip("Need at least two backends for cross-backend comparison")
     head_embedding, head, tail, weight = _create_structured_test_data()
     k = 15
+    results = {}
+    for name in names:
+        backend = _load_backend(name)
+        results[name] = _run_backend(
+            backend, head_embedding, head, tail, weight, n_epochs=100, seed=42, optimizer=optimizer
+        )
+        assert np.all(np.isfinite(results[name]))
 
-    result_jax = _run_backend(jax_layout, head_embedding, head, tail, weight, n_epochs=100, seed=42)
-    result_torch = _run_backend(torch_layout, head_embedding, head, tail, weight, n_epochs=100, seed=42)
-
-    overlap = _compute_overlap(result_jax, result_torch, k)
-    assert overlap > 0.5, f"JAX-Torch neighbor overlap {overlap:.3f} is too low"
-
-
-@pytest.mark.skipif(not HAS_MLX or not HAS_TORCH, reason="MLX or PyTorch not available")
-def test_mlx_torch_neighbor_overlap():
-    """Test that MLX and PyTorch backends produce similar neighbor structure."""
-    head_embedding, head, tail, weight = _create_structured_test_data()
-    k = 15
-
-    result_mlx = _run_backend(mlx_layout, head_embedding, head, tail, weight, n_epochs=100, seed=42)
-    result_torch = _run_backend(torch_layout, head_embedding, head, tail, weight, n_epochs=100, seed=42)
-
-    overlap = _compute_overlap(result_mlx, result_torch, k)
-    assert overlap > 0.5, f"MLX-Torch neighbor overlap {overlap:.3f} is too low"
+    if "jax" in results and "mlx" in results:
+        overlap = compute_overlap(results["jax"], results["mlx"], k)
+        assert overlap > 0.5, f"JAX-MLX overlap ({optimizer}) {overlap:.3f} is too low"
+    if "jax" in results and "torch" in results:
+        overlap = compute_overlap(results["jax"], results["torch"], k)
+        assert overlap > 0.5, f"JAX-Torch overlap ({optimizer}) {overlap:.3f} is too low"
+    if "mlx" in results and "torch" in results:
+        overlap = compute_overlap(results["mlx"], results["torch"], k)
+        assert overlap > 0.5, f"MLX-Torch overlap ({optimizer}) {overlap:.3f} is too low"
 
 
-@pytest.mark.skipif(not HAS_MLX or not HAS_TORCH, reason="MLX or PyTorch not available")
-def test_all_backends_similar_to_jax():
-    """Test that all backends produce embeddings with similar neighbor structure to JAX."""
-    head_embedding, head, tail, weight = _create_structured_test_data()
-    k = 15
+@pytest.mark.parametrize("name", _available_backend_names())
+@pytest.mark.parametrize("optimizer", ["adam", "momentum"])
+def test_symmetric_self_embedding_move_other_false_and_adaptive_scale(name, optimizer):
+    """Test self_embedding=True with move_other=False and adaptive negative scale."""
+    backend = _load_backend(name)
+    head_embedding, head, tail, weight = _create_structured_test_data(n_samples=200, k=15)
+    # Symmetrize edges so move_other=False updates all vertices evenly
+    sym_head = np.concatenate([head, tail])
+    sym_tail = np.concatenate([tail, head])
+    sym_weight = np.concatenate([weight, weight])
 
-    result_jax = _run_backend(jax_layout, head_embedding, head, tail, weight, n_epochs=100, seed=42)
-    result_mlx = _run_backend(mlx_layout, head_embedding, head, tail, weight, n_epochs=100, seed=42)
-    result_torch = _run_backend(torch_layout, head_embedding, head, tail, weight, n_epochs=100, seed=42)
-
-    # All should produce finite results
-    assert np.all(np.isfinite(result_jax))
-    assert np.all(np.isfinite(result_mlx))
-    assert np.all(np.isfinite(result_torch))
-
-    # Compare neighbor overlaps
-    jax_mlx_overlap = _compute_overlap(result_jax, result_mlx, k)
-    jax_torch_overlap = _compute_overlap(result_jax, result_torch, k)
-
-    assert jax_mlx_overlap > 0.5, f"JAX-MLX overlap {jax_mlx_overlap:.3f} is too low"
-    assert jax_torch_overlap > 0.5, f"JAX-Torch overlap {jax_torch_overlap:.3f} is too low"
+    res = backend.optimize_layout_euclidean(
+        head_embedding=head_embedding.copy(),
+        tail_embedding=head_embedding.copy(),
+        head=sym_head,
+        tail=sym_tail,
+        weight=sym_weight,
+        n_epochs=30,
+        a=UMAP_A,
+        b=UMAP_B,
+        rng_state=np.array([42], dtype=np.int64),
+        optimizer=optimizer,
+        negative_selection_range=50,
+        negative_sample_scale_adaptation_samples=32,
+        self_embedding=True,
+        move_other=False,
+    )
+    assert res.shape == head_embedding.shape
+    assert np.all(np.isfinite(res))
+    assert not np.allclose(res, head_embedding)

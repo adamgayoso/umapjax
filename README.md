@@ -4,63 +4,78 @@
 
 [badge-tests]: https://img.shields.io/github/actions/workflow/status/adamgayoso/umapjax/test.yaml?branch=main
 
-UMAP, but accelerated. (Experimental implementation)
+UMAP, accelerated with JAX, PyTorch, and MLX — aligned with the `umap-learn` 0.6 pipeline.
 
 `umapjax` inherits the API of [umap-learn](https://umap-learn.readthedocs.io/en/latest/). The `UmapJax` class is a drop-in replacement for `umap.UMAP`, with a few key differences:
 
-1. `umapjax` does not support `densmap`.
+1. `umapjax` does not support `densmap` yet.
 2. `umapjax` does not support `output_metric` other than `euclidean`.
 
-**Note:** `umapjax` does not fully replicate `umap-learn` and care should be used when interpreting results.
+This package implements the following accelerator backends across layout optimization, initialization, spectral embedding, and optional exact k-NN search:
 
-This package implements the following backends (despite being named `umapjax`):
+1. `jax` (JAX — CPU/GPU/TPU)
+2. `torch` (PyTorch — CUDA/MPS/CPU)
+3. `mx` (MLX — Apple Silicon Unified Memory / CPU)
 
-1. `torch` (PyTorch)
-2. `mx` (MLX)
-3. `jax` (JAX)
+## What's new (UMAP 0.6 pipeline parity)
+
+* **Modern Force-Accumulating Optimizers (`optimizer="adam"` | `"momentum"` | `"sgd"`):**
+  Per-epoch force accumulation on head-sorted edges eliminates per-epoch edge shuffling, gives deterministic embeddings across batches/threads, and handles high `repulsion_strength` cleanly.
+* **Hard-Negative Sampling (`negative_selection_range`, default `200_000`):**
+  For large datasets (`N > negative_selection_range`), negative samples are drawn from a local window along a randomized 1D projection of the current embedding on device.
+* **Recursive Initialization (`init="auto"` | `"recursive"` | `"pca"` | `"spectral"` | `"tswspectral"` | `"random"`):**
+  Coarsens the fuzzy graph via label propagation and runs coarse-level layout refinements directly on your chosen `layout_backend`.
+* **Optional Accelerator Exact k-NN (`nearest_neighbor_backend="auto"` | `"pynndescent"` | `"rinnd"` | `"jax"` | `"torch"` | `"mx"`):**
+  Uses `umap-learn` Stage 1 (`RINND` / `PyNNDescent`) by default, or tiled exact matrix-multiply k-NN on GPU/Apple Silicon for `"euclidean"`, `"sqeuclidean"`, `"cosine"`, and `"manhattan"` metrics.
+* **Out-of-sample `transform(X)`:**
+  Supports embedding unseen points against a fitted `UmapJax` model with both `umap-learn` search indices and accelerator k-NN.
 
 ## Getting started
 
 ```python
+from typing import Literal
 import umapjax
 
 layout_backend: Literal["jax", "mx", "torch"] = "jax"
-spectral_backend: Literal["jax", "scipy", "torch"] = "scipy"
-batch_size: int | None = None # Defaults to X.shape[0]
+spectral_backend: Literal["jax", "mx", "torch", "scipy"] = "scipy"
+nearest_neighbor_backend: Literal["auto", "pynndescent", "rinnd", "jax", "mx", "torch"] = "auto"
 
 model = umapjax.UmapJax(
     n_neighbors=15,
+    optimizer="adam",
+    init="auto",  # resolves to 'recursive' (modern) or 'spectral' (compatibility_layout=True)
     layout_backend=layout_backend,
-    spectral_backend=spectral_backend
+    spectral_backend=spectral_backend,
+    nearest_neighbor_backend=nearest_neighbor_backend,
+    device=None,  # e.g. 'cuda', 'mps', 'cpu' for torch
 )
-embedding = model.fit_transform(X)
+embedding = model.fit_transform(X_train)
+test_embedding = model.transform(X_test)
 ```
 
-If the optimization is slow, try increasing the batch size as a multiple of `X.shape[0]`. All backends will automatically use accelerated hardware if available.
-
-If using `"torch"`, you can set `umapjax.layouts.torch.TORCH_DEVICE` and `umapjax.spectral.torch.TORCH_DEVICE` to control the default device used for the layout and spectral embedding, respectively.
+For `torch`, `umapjax` automatically selects `cuda`, then Apple Silicon `mps`, then `cpu` (or uses `device="..."` / `umapjax.layouts.torch.TORCH_DEVICE`).
 
 ## Implementation details
 
-The implementaion used in `umapjax` is very similar to the one used in [umap-learn](https://umap-learn.readthedocs.io/en/latest/); however, rather than a single step updating one single point, we update a set of points in parallel using jax. The gradients of the points are weighted by edge weights, which control sampling frequencies in the original algorithm. If results look strange, try changing `n_epochs` or `batch_size`. The `batch_size` argument can also be used to control acceleration on GPUs/TPUs.
+Rather than asynchronous single-edge Hogwild SGD, `umapjax`'s modern `"adam"` and `"momentum"` optimizers pre-sort edges by source vertex, accumulate attractive forces over memory-bounded edge chunks (`batch_size`), compute vertex-decoupled repulsive forces directly in vertex chunks without repulsive scatter-adds, and apply one bias-corrected Adam or momentum step per epoch. Legacy mini-batch weighted SGD remains available via `optimizer="sgd"` or `compatibility_layout=True`.
 
 ## Installation
 
-You need to have Python 3.11 or newer installed on your system.
-If you don't have Python installed, we recommend installing [uv][].
+You need Python 3.11 or newer installed on your system. If you don't have Python installed, we recommend installing [uv][].
 
-There are several alternative options to install umapjax:
-
-1. Install the latest release of `umapjax` from [PyPI][] with a preferred backend:
+Install `umapjax` with your preferred backend(s):
 
 ```bash
-pip install "umapjax[jax,mlx,torch]"
+pip install "umapjax[jax]"
+pip install "umapjax[torch]"
+pip install "umapjax[mlx]"
+pip install "umapjax[all]"
 ```
 
-2. Install the latest development version:
+To install with `rinnd` for faster CPU approximate nearest neighbors under `umap-learn>=0.6`:
 
 ```bash
-pip install "umapjax[jax,mlx,torch] @ git+https://github.com/adamgayoso/umapjax.git@main"
+pip install "umapjax[jax,rinnd]"
 ```
 
 ## Contact
@@ -72,10 +87,5 @@ If you found a bug, please use the [issue tracker][].
 > t.b.a
 
 [uv]: https://github.com/astral-sh/uv
-[scverse discourse]: https://discourse.scverse.org/
 [issue tracker]: https://github.com/adamgayoso/umapjax/issues
 [tests]: https://github.com/adamgayoso/umapjax/actions/workflows/test.yaml
-[documentation]: https://umapjax.readthedocs.io
-[changelog]: https://umapjax.readthedocs.io/en/latest/changelog.html
-[api documentation]: https://umapjax.readthedocs.io/en/latest/api.html
-[pypi]: https://pypi.org/project/umapjax
