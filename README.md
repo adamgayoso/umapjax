@@ -57,7 +57,24 @@ For `torch`, `umapjax` automatically selects `cuda`, then Apple Silicon `mps`, t
 
 ## Implementation details
 
-Rather than asynchronous single-edge Hogwild SGD, `umapjax`'s modern `"adam"` and `"momentum"` optimizers pre-sort edges by source vertex, accumulate attractive forces over memory-bounded edge chunks (`batch_size`), compute vertex-decoupled repulsive forces directly in vertex chunks without repulsive scatter-adds, and apply one bias-corrected Adam or momentum step per epoch. Legacy mini-batch weighted SGD remains available via `optimizer="sgd"` or `compatibility_layout=True`.
+`umapjax` is designed to be faithful to the `umap-learn` 0.6 algorithm while vectorizing the compute-heavy stages for GPUs, TPUs, and Apple Silicon. Wherever CPU-side logic is already fast and exact, `umapjax` delegates directly to `umap-learn`:
+
+| Pipeline stage | `umap-learn` 0.6 | `umapjax` |
+|---|---|---|
+| **Stage 1: k-NN & fuzzy graph** | `RINND` / `PyNNDescent` + `smooth_knn_dist` + `compute_membership_strengths` | Identical by default (`nearest_neighbor_backend="auto"`). Optional `"jax"`/`"torch"`/`"mx"` backends use tiled exact k-NN and still delegate fuzzy membership strengths to `umap-learn`. |
+| **Initialization (`init="auto"` / `"recursive"`)** | `umap.label_prop` graph coarsening, PCA anchoring + Procrustes alignment, coarse layout refinement, and `_rescale_embedding` | Delegates graph coarsening, hub/outlier labeling, layout expansion, PCA anchoring/Procrustes, and rescaling directly to `umap-learn` 0.6 (with NumPy fallbacks on 0.5.x), while running coarse layout refinements on your `layout_backend`. |
+| **Multi-component spectral layout** | `umap.spectral.component_layout` + LOBPCG / ARPACK | Delegates `component_layout` to `umap-learn`, with dense `eigh` / LOBPCG on `spectral_backend`. |
+| **Schedules & adaptive repulsion** | `_create_alpha_schedule` and `_sample_negative_force_ratio` | Delegates both directly to `umap.layouts`. |
+| **Layout optimization (`"adam"` / `"momentum"`)** | Per-epoch force accumulation on CPU with `epochs_per_sample` edge thinning and per-edge negative sampling | Per-epoch force accumulation on device using continuous edge weights and vertex-decoupled repulsion (details below). Legacy mini-batch SGD remains available via `optimizer="sgd"` or `compatibility_layout=True`. |
+| **Hard-negative sampling** | Random 1D projection + local window (`negative_selection_range`) | Same random 1D projection window algorithm, executed on device with an `O(N)` inverse permutation for vertex ranks. |
+
+### Intentional differences from `umap-learn` 0.6
+
+1. **Continuous edge weights instead of `epochs_per_sample` thinning:** Rather than skipping weak edges on some epochs with integer `epochs_per_sample` counters (which creates irregular, variable-length work per epoch on accelerators), `umapjax` processes all retained edges every epoch weighted by their normalized membership strength `w / max(w)` — the exact expected value of `umap-learn`'s sampling schedule.
+2. **Two-pass vertex-decoupled repulsion:** Instead of looping over negative samples per edge, `umapjax` splits each epoch into:
+   - **Pass 1 (attractive):** Accumulates attractive forces over head-sorted edges in memory-bounded chunks (`batch_size`).
+   - **Pass 2 (repulsive):** Samples negative targets directly per vertex chunk (weighted by each vertex's outgoing edge weight sum), eliminating repulsive scatter-adds and improving GPU/Metal throughput.
+3. **Device PRNGs and `float32` arithmetic:** Each backend uses its native PRNG (`jax.random`, `torch.Generator`, `mlx.core.random`) in `float32`. Coordinates are therefore not bit-for-bit identical to CPU `umap-learn`, but produce statistically equivalent embeddings (matching `umap-learn` 0.6 on k-NN preservation, trustworthiness, and global distance correlation in `benchmarks/benchmark_umap06.py`).
 
 ## Installation
 
