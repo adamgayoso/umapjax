@@ -7,7 +7,7 @@ from sklearn.datasets import load_digits, make_blobs
 from sklearn.manifold import trustworthiness
 
 import umapjax
-from conftest import AVAILABLE_LAYOUT_BACKENDS, HAS_JAX
+from _helpers import AVAILABLE_LAYOUT_BACKENDS, HAS_JAX
 from umapjax._init import _build_pca_anchor, _procrustes_align, coarsen_graph_label_prop, recursive_init
 
 

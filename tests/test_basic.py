@@ -7,7 +7,7 @@ from sklearn.manifold import trustworthiness
 from sklearn.neighbors import NearestNeighbors
 
 import umapjax
-from conftest import (
+from _helpers import (
     AVAILABLE_KNN_BACKENDS,
     AVAILABLE_LAYOUT_BACKENDS,
     AVAILABLE_SPECTRAL_BACKENDS,

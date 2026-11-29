@@ -5,7 +5,7 @@ import pytest
 import scipy.sparse
 import umap.spectral
 
-from conftest import AVAILABLE_LAYOUT_BACKENDS, HAS_JAX, HAS_TORCH
+from _helpers import AVAILABLE_LAYOUT_BACKENDS, HAS_JAX, HAS_TORCH
 
 _SPECTRAL_MODULES = {
     "jax": "umapjax.spectral.jax",

@@ -6,7 +6,7 @@ import umap.umap_
 from sklearn.datasets import make_blobs
 from sklearn.neighbors import NearestNeighbors
 
-from conftest import AVAILABLE_KNN_BACKENDS
+from _helpers import AVAILABLE_KNN_BACKENDS
 from umapjax.knn import fuzzy_simplicial_set_from_knn, knn_search, smooth_knn_dist
 
 

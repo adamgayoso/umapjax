@@ -7,7 +7,7 @@ import pytest
 from sklearn.datasets import make_blobs
 from sklearn.neighbors import NearestNeighbors
 
-from conftest import HAS_JAX, HAS_MLX, HAS_TORCH, compute_overlap
+from _helpers import HAS_JAX, HAS_MLX, HAS_TORCH, compute_overlap
 
 # Typical UMAP parameters (a, b) computed from min_dist=0.1
 UMAP_A = 1.576943
