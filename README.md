@@ -19,15 +19,15 @@ This package implements the following accelerator backends across layout optimiz
 
 ## What's new (UMAP 0.6 pipeline parity)
 
-* **Modern Force-Accumulating Optimizers (`optimizer="adam"` | `"momentum"` | `"sgd"`):**
+- **Modern Force-Accumulating Optimizers (`optimizer="adam"` | `"momentum"` | `"sgd"`):**
   Per-epoch force accumulation on head-sorted edges eliminates per-epoch edge shuffling, gives deterministic embeddings across batches/threads, and handles high `repulsion_strength` cleanly.
-* **Hard-Negative Sampling (`negative_selection_range`, default `200_000`):**
+- **Hard-Negative Sampling (`negative_selection_range`, default `200_000`):**
   For large datasets (`N > negative_selection_range`), negative samples are drawn from a local window along a randomized 1D projection of the current embedding on device.
-* **Recursive Initialization (`init="auto"` | `"recursive"` | `"pca"` | `"spectral"` | `"tswspectral"` | `"random"`):**
+- **Recursive Initialization (`init="auto"` | `"recursive"` | `"pca"` | `"spectral"` | `"tswspectral"` | `"random"`):**
   Coarsens the fuzzy graph via label propagation and runs coarse-level layout refinements directly on your chosen `layout_backend`.
-* **Optional Accelerator Exact k-NN (`nearest_neighbor_backend="auto"` | `"pynndescent"` | `"rinnd"` | `"jax"` | `"torch"` | `"mx"`):**
+- **Optional Accelerator Exact k-NN (`nearest_neighbor_backend="auto"` | `"pynndescent"` | `"rinnd"` | `"jax"` | `"torch"` | `"mx"`):**
   Uses `umap-learn` Stage 1 (`RINND` / `PyNNDescent`) by default, or tiled exact matrix-multiply k-NN on GPU/Apple Silicon for `"euclidean"`, `"sqeuclidean"`, `"cosine"`, and `"manhattan"` metrics.
-* **Out-of-sample `transform(X)`:**
+- **Out-of-sample `transform(X)`:**
   Supports embedding unseen points against a fitted `UmapJax` model with both `umap-learn` search indices and accelerator k-NN.
 
 ## Getting started
@@ -59,14 +59,14 @@ For `torch`, `umapjax` automatically selects `cuda`, then Apple Silicon `mps`, t
 
 `umapjax` is designed to be faithful to the `umap-learn` 0.6 algorithm while vectorizing the compute-heavy stages for GPUs, TPUs, and Apple Silicon. Wherever CPU-side logic is already fast and exact, `umapjax` delegates directly to `umap-learn`:
 
-| Pipeline stage | `umap-learn` 0.6 | `umapjax` |
-|---|---|---|
-| **Stage 1: k-NN & fuzzy graph** | `RINND` / `PyNNDescent` + `smooth_knn_dist` + `compute_membership_strengths` | Identical by default (`nearest_neighbor_backend="auto"`). Optional `"jax"`/`"torch"`/`"mx"` backends use tiled exact k-NN and still delegate fuzzy membership strengths to `umap-learn`. |
+| Pipeline stage                                     | `umap-learn` 0.6                                                                                                             | `umapjax`                                                                                                                                                                                                                                   |
+| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Stage 1: k-NN & fuzzy graph**                    | `RINND` / `PyNNDescent` + `smooth_knn_dist` + `compute_membership_strengths`                                                 | Identical by default (`nearest_neighbor_backend="auto"`). Optional `"jax"`/`"torch"`/`"mx"` backends use tiled exact k-NN and still delegate fuzzy membership strengths to `umap-learn`.                                                    |
 | **Initialization (`init="auto"` / `"recursive"`)** | `umap.label_prop` graph coarsening, PCA anchoring + Procrustes alignment, coarse layout refinement, and `_rescale_embedding` | Delegates graph coarsening, hub/outlier labeling, layout expansion, PCA anchoring/Procrustes, and rescaling directly to `umap-learn` 0.6 (with NumPy fallbacks on 0.5.x), while running coarse layout refinements on your `layout_backend`. |
-| **Multi-component spectral layout** | `umap.spectral.component_layout` + LOBPCG / ARPACK | Delegates `component_layout` to `umap-learn`, with dense `eigh` / LOBPCG on `spectral_backend`. |
-| **Schedules & adaptive repulsion** | `_create_alpha_schedule` and `_sample_negative_force_ratio` | Delegates both directly to `umap.layouts`. |
-| **Layout optimization (`"adam"` / `"momentum"`)** | Per-epoch force accumulation on CPU with `epochs_per_sample` edge thinning and per-edge negative sampling | Per-epoch force accumulation on device using continuous edge weights and vertex-decoupled repulsion (details below). Legacy mini-batch SGD remains available via `optimizer="sgd"` or `compatibility_layout=True`. |
-| **Hard-negative sampling** | Random 1D projection + local window (`negative_selection_range`) | Same random 1D projection window algorithm, executed on device with an `O(N)` inverse permutation for vertex ranks. |
+| **Multi-component spectral layout**                | `umap.spectral.component_layout` + LOBPCG / ARPACK                                                                           | Delegates `component_layout` to `umap-learn`, with dense `eigh` / LOBPCG on `spectral_backend`.                                                                                                                                             |
+| **Schedules & adaptive repulsion**                 | `_create_alpha_schedule` and `_sample_negative_force_ratio`                                                                  | Delegates both directly to `umap.layouts`.                                                                                                                                                                                                  |
+| **Layout optimization (`"adam"` / `"momentum"`)**  | Per-epoch force accumulation on CPU with `epochs_per_sample` edge thinning and per-edge negative sampling                    | Per-epoch force accumulation on device using continuous edge weights and vertex-decoupled repulsion (details below). Legacy mini-batch SGD remains available via `optimizer="sgd"` or `compatibility_layout=True`.                          |
+| **Hard-negative sampling**                         | Random 1D projection + local window (`negative_selection_range`)                                                             | Same random 1D projection window algorithm, executed on device with an `O(N)` inverse permutation for vertex ranks.                                                                                                                         |
 
 ### Intentional differences from `umap-learn` 0.6
 
